@@ -118,8 +118,12 @@ impl<'a> Tree<'a> {
         path == root || (path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/'))) || root == b"/System/Volumes/Data"
     }
     pub fn write(&self, path: &std::path::Path) -> std::io::Result<u64> {
-        let tmp = path.with_extension("tmp");
-        let mut f = std::io::BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        // New file, owner only, never through a symlink: the cache holds private file paths.
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+        let mut f = std::io::BufWriter::with_capacity(1 << 20, file);
         f.write_all(bytes_of(std::slice::from_ref(&self.hdr)))?;
         f.write_all(bytes_of(self.nodes))?;
         f.write_all(bytes_of(self.unscanned))?;

@@ -112,7 +112,30 @@ fn canon(p: &str) -> Vec<u8> {
     if b == b"/" { DATA.as_bytes().to_vec() } else { b.to_vec() }
 }
 
-fn cache_dir() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join("Library/Caches/apfs-du") }
+/// Home directory of the current user. There is no fallback to a shared directory.
+fn home() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) { return Some(PathBuf::from(h)); }
+    let pw = unsafe { libc::getpwuid(libc::getuid()) };
+    if pw.is_null() || unsafe { (*pw).pw_dir.is_null() } { return None; }
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_bytes())))
+}
+
+fn cache_dir() -> PathBuf {
+    home().unwrap_or_else(|| fail("cannot find the home directory; give --cache FILE or --no-cache")).join("Library/Caches/apfs-du")
+}
+
+/// Makes the default cache directory (owner only) and checks that it is a real directory of this user.
+/// The cache holds file paths, which are private data.
+fn secure_cache_dir(d: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d);
+    let md = std::fs::symlink_metadata(d).map_err(|e| format!("cannot make cache directory {}: {e}", d.display()))?;
+    if !md.file_type().is_dir() || md.uid() != unsafe { libc::getuid() } {
+        return Err(format!("cache directory {} is not a directory of this user; give --cache FILE or --no-cache", d.display()));
+    }
+    if md.mode() & 0o077 != 0 { let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)); }
+    Ok(())
+}
 
 fn default_cache(root: &[u8]) -> PathBuf {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -182,7 +205,7 @@ fn cmd_scan(a: &Args) -> i32 {
     let mut cache_json = "null".to_string();
     if !a.no_cache {
         let path = a.cache.clone().unwrap_or_else(|| default_cache(&root));
-        if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+        if a.cache.is_none() { secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e)); }
         if path.exists() { let _ = std::fs::rename(&path, path.with_extension("prev")); }
         match t.write(&path) {
             Ok(len) => cache_json = format!("{{\"path\":{},\"bytes\":{len}}}", esc(&path.to_string_lossy())),

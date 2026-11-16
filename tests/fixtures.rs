@@ -233,3 +233,24 @@ fn help_is_present_and_small() {
     }
     assert!(text.len() < 6000, "help must stay small for agents: {}", text.len());
 }
+
+#[test]
+fn cache_is_private_and_never_in_a_shared_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    scan();
+    assert_eq!(std::fs::metadata(CACHE).unwrap().permissions().mode() & 0o777, 0o600);
+    // Default cache directory: under HOME, owner only.
+    let home = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fake-home");
+    let _ = std::fs::remove_dir_all(home);
+    std::fs::create_dir_all(home).unwrap();
+    let out = Command::new(BIN).args(["scan", concat!(env!("CARGO_MANIFEST_DIR"), "/src")]).env("HOME", home).output().unwrap();
+    assert!(out.status.success());
+    let d = format!("{home}/Library/Caches/apfs-du");
+    assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+    // A symlink in place of the cache directory is refused.
+    std::fs::remove_dir_all(&d).unwrap();
+    std::os::unix::fs::symlink("/tmp", &d).unwrap();
+    let out = Command::new(BIN).args(["scan", concat!(env!("CARGO_MANIFEST_DIR"), "/src")]).env("HOME", home).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not a directory of this user"));
+}
