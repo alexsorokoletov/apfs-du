@@ -25,10 +25,13 @@ pub struct Options {
     pub min_file: u64,
     /// The scan root is the root of a volume: all owners of a block are in the scan.
     pub whole_volume: bool,
+    /// Files that can share blocks and are smaller than this are not opened to read their extents.
+    /// Their bytes go into the range (`uncertain`). 0 = map all files (exact, slower).
+    pub map_min: u64,
 }
 
 #[derive(Default)]
-pub struct Stats { pub entries: u64, pub dirs: u64, pub skipped_other: u32, pub skipped_dataless: u32, pub clone_files: u64, pub changed_clone_files: u64, pub hard_link_names: u64, pub extents: u64, pub unmapped_files: u64 }
+pub struct Stats { pub entries: u64, pub dirs: u64, pub skipped_other: u32, pub skipped_dataless: u32, pub clone_files: u64, pub changed_clone_files: u64, pub hard_link_names: u64, pub extents: u64, pub unmapped_files: u64, pub small_not_mapped: u64 }
 
 pub struct ScanOut { pub nodes: Vec<Node>, pub names: Vec<u8>, pub unscanned: Vec<Unread>, pub stats: Stats }
 
@@ -57,7 +60,7 @@ struct Local { nodes: Vec<(u32, Raw)>, names: Vec<u8>, members: Vec<Member>, ext
 
 struct Queue { jobs: Vec<Job>, active: usize }
 
-struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, min_file: u64 }
+struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, min_file: u64, map_min: u64 }
 
 impl Local {
     fn name(&mut self, n: &[u8]) -> (u32, u16) {
@@ -166,6 +169,8 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
     let can_share = reg && e.alloc > 0 && !dataless && (e.ext & sys::EF_MAY_SHARE_BLOCKS != 0 || e.refcnt > 1);
     let hard = reg && e.nlink > 1;
     let pure = can_share && !hard && e.ext & sys::EF_SHARES_ALL_BLOCKS != 0 && e.refcnt > 1;
+    // To open a file is expensive (the kernel makes a vnode). Small files are not mapped.
+    let big = e.alloc >= ctx.map_min;
     let keep = e.alloc >= ctx.min_file;
     let node = if keep { ctx.next_id.fetch_add(1, Ordering::Relaxed) } else { NONE };
     let mut flags = F_FILE;
@@ -175,7 +180,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
         flags |= F_HARDLINK;
         l.st.hard_link_names += 1;
         let key = e.fileid | HARD_KEY;
-        if can_share && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
+        if can_share && big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
         l.members.push(Member { key, alloc: e.alloc, aux: e.total, private: 0, dir, node, expected: e.nlink, kind: Kind::Hard });
         (n_reclaim, n_shared) = (0, e.alloc); // one name alone frees nothing
     } else {
@@ -185,13 +190,13 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
             flags |= F_CLONE;
             l.st.clone_files += 1;
             let key = (e.cloneid & !(HARD_KEY | PURE_KEY)) | PURE_KEY;
-            if !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
+            if big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
             l.members.push(Member { key, alloc: e.alloc, aux: 0, private: 0, dir, node, expected: e.refcnt, kind: Kind::Pure });
             (n_reclaim, n_shared) = (0, e.alloc);
         } else if can_share {
             flags |= F_CLONE;
             l.st.changed_clone_files += 1;
-            match l.map(dirfd, e, e.fileid, true) {
+            match if big { l.map(dirfd, e, e.fileid, true) } else { None } {
                 Some((mapped, private)) => {
                     // Bytes outside the data extents (extended attributes, resource fork) are private.
                     let rem = e.alloc.saturating_sub(mapped);
@@ -200,7 +205,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
                     (n_reclaim, n_shared) = (rem, e.alloc - rem); // the extent pass moves owned bytes to reclaim
                 }
                 None => {
-                    l.st.unmapped_files += 1;
+                    if big { l.st.unmapped_files += 1; } else { l.st.small_not_mapped += 1; }
                     me.uncertain += e.alloc;
                     (n_reclaim, n_uncertain) = (0, e.alloc);
                 }
@@ -262,6 +267,7 @@ pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
         waiting: AtomicUsize::new(0),
         next_id: AtomicU32::new(1),
         min_file: opt.min_file,
+        map_min: opt.map_min,
     };
     let locals: Vec<Local> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..opt.threads.max(1)).map(|_| s.spawn(|| worker(&ctx, opt.background))).collect();
@@ -311,7 +317,7 @@ fn build(locals: Vec<Local>, count: usize, whole: bool) -> ScanOut {
         exts.append(&mut l.exts);
         unread.append(&mut l.unread);
         st.entries += l.st.entries; st.dirs += l.st.dirs; st.skipped_other += l.st.skipped_other; st.skipped_dataless += l.st.skipped_dataless;
-        st.clone_files += l.st.clone_files; st.changed_clone_files += l.st.changed_clone_files; st.hard_link_names += l.st.hard_link_names; st.unmapped_files += l.st.unmapped_files;
+        st.clone_files += l.st.clone_files; st.changed_clone_files += l.st.changed_clone_files; st.hard_link_names += l.st.hard_link_names; st.unmapped_files += l.st.unmapped_files; st.small_not_mapped += l.st.small_not_mapped;
     }
     // 2. Sum directories upward. A child ID is always larger than its parent ID.
     for i in (1..count).rev() {

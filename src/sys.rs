@@ -121,14 +121,14 @@ pub fn stat_one(path: &[u8], buf: &mut [u8]) -> Result<(), i32> {
 
 pub fn errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }
 
-pub fn errno_text(e: i32) -> &'static str {
+pub fn errno_text(e: i32) -> String {
     match e {
-        libc::EPERM => "operation not permitted (privacy protection; give Full Disk Access)",
-        libc::EACCES => "permission denied",
-        libc::ENOENT => "not found (changed during scan)",
-        libc::ENAMETOOLONG => "path too long",
-        libc::EMFILE | libc::ENFILE => "too many open files",
-        _ => "read error",
+        libc::EPERM => "operation not permitted (privacy protection; give Full Disk Access)".into(),
+        libc::EACCES => "permission denied".into(),
+        libc::ENOENT => "not found (changed during scan)".into(),
+        libc::ENAMETOOLONG => "path too long".into(),
+        libc::EMFILE | libc::ENFILE => "too many open files".into(),
+        _ => format!("read error: {}", std::io::Error::from_raw_os_error(e)),
     }
 }
 

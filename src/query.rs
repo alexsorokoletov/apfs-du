@@ -200,7 +200,7 @@ fn notes(reclaim: u64, uncertain: u64, shared_out: u64, flags: u16, snapshots: i
     let mut v: Vec<String> = Vec::new();
     if shared_out > 0 { v.push(format!("{shared_out} bytes are also used by clones or hard links outside this path. They stay in use after a delete.")); }
     if uncertain > 0 {
-        let why = if whole { "Some files could not be opened to read their block addresses." } else { "Some files can share blocks with files outside the scanned directory. Scan the full volume for an exact value." };
+        let why = if whole { "Small files that can share blocks were not mapped. Run scan with --exact for an exact value." } else { "Some files can share blocks with files outside the scanned directory. Scan the full volume for an exact value." };
         v.push(format!("The delete frees between {reclaim} and {} bytes. {why}", reclaim + uncertain));
     }
     if flags & F_UNREADABLE != 0 { v.push("This path was not read. Its sizes are not complete.".into()); }
@@ -304,7 +304,7 @@ pub fn diff(a: &Tree, b: &Tree, ao: u32, bo: u32, n: usize, m: Metric) -> String
 // ---------- volume / unscanned ----------
 
 pub fn unscanned_json(t: &Tree, limit: usize) -> String {
-    let rows: Vec<String> = t.unscanned.iter().take(limit).map(|u| format!("{{\"path\":{},\"reason\":{}}}", esc(&t.abs_path(u.id)), esc(sys::errno_text(u.errno)))).collect();
+    let rows: Vec<String> = t.unscanned.iter().take(limit).map(|u| format!("{{\"path\":{},\"reason\":{}}}", esc(&t.abs_path(u.id)), esc(&sys::errno_text(u.errno)))).collect();
     format!("{{\"count\":{},\"paths\":[{}]}}", t.unscanned.len(), rows.join(","))
 }
 

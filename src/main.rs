@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 use tree::{Mapped, Tree};
 
 const DATA: &str = "/System/Volumes/Data";
+/// Files that can share blocks are opened to read their extents only from this size.
+const MAP_MIN: u64 = 128 * 1024;
 
 const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk. Read-only. Output is JSON.
 
 SIZES (bytes), for each file or directory:
   reclaimable      Bytes that become free if you delete the item. Use this number.
-  reclaimable_max  Upper limit. Shown when changed clones make the value a range.
+  reclaimable_max  Upper limit. Shown when the value is a range (see NOTES).
   allocated        Blocks the item refers to. Same as `du`. Clones are counted each time.
   logical          Apparent size (what `ls -l` shows).
   shared_outside   Bytes also used by clones or hard links outside the item.
@@ -45,15 +47,20 @@ OPTIONS
   --cache FILE     Cache file to write or read. Default: ~/Library/Caches/apfs-du/.
   --no-cache       scan: write nothing to disk.
   --min-file SIZE  scan: files smaller than this are summed, not listed (default 1M).
-  --threads N      scan: worker threads (default: number of performance cores).
+  --threads N      scan: worker threads (default 4; more gives no speed, only CPU cost).
   --background     scan: low priority, on the efficiency cores.
+  --exact          scan: read the block addresses of all files that can share blocks
+                   (default: only files of 128K and larger; smaller ones give a range).
 
 NOTES
   top, tree, explain and diff read the cache. They do not scan again. Each result has
   scan_age_s. Run scan again if the age is too large.
   "partial": true means some paths were not read (see "unscanned"). Give the terminal
   Full Disk Access to read them.
-  Snapshots hold blocks of deleted files until the snapshot is deleted.
+  Exact values need a scan of the full volume (the default PATH). A scan of a
+  directory cannot see partners of clones outside it, so it can give a range.
+  Snapshots hold blocks of deleted files until the snapshot is deleted. `explain FILE`
+  shows frees_now: the bytes that become free at once.
   This tool never deletes or changes files.
 
 EXAMPLE
@@ -62,7 +69,7 @@ EXAMPLE
 Exit codes: 0 success, 1 error, 2 usage error, 3 partial scan (results are valid, not complete).
 "#;
 
-struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool }
+struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64 }
 
 fn usage(msg: &str) -> ! { println!("{{\"schema\":1,\"error\":{},\"hint\":\"run apfs-du --help\"}}", esc(msg)); std::process::exit(2) }
 fn fail(msg: &str) -> ! { println!("{{\"schema\":1,\"error\":{}}}", esc(msg)); std::process::exit(1) }
@@ -80,7 +87,7 @@ fn parse_size(s: &str) -> Option<u64> {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, min_file: 1 << 20, threads: None, background: false };
+    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
@@ -97,6 +104,8 @@ fn parse_args() -> Args {
             "--min-file" => a.min_file = parse_size(&val("--min-file")).unwrap_or_else(|| usage("--min-file needs a size, for example 1M")),
             "--threads" => a.threads = Some(val("--threads").parse().unwrap_or_else(|_| usage("--threads needs a number"))),
             "--background" => a.background = true,
+            "--exact" => a.exact = true,
+            "--map-min" => a.map_min = parse_size(&val("--map-min")).unwrap_or_else(|| usage("--map-min needs a size")), // for tests and tuning
             s if s.starts_with('-') && s.len() > 1 => usage(&format!("unknown option {s}")),
             _ if a.cmd.is_empty() => a.cmd = x,
             _ => a.pos.push(x),
@@ -177,10 +186,11 @@ fn cmd_scan(a: &Args) -> i32 {
     let vol = sys::volume_info(&root).unwrap_or_default();
     let mount = vol.mount.clone();
     let snap = std::thread::spawn(move || sys::snapshot_count(&mount));
-    let threads = a.threads.unwrap_or_else(sys::perf_cores).clamp(1, 64);
+    // Measured: above 4 threads the kernel locks give no more speed and the CPU cost grows fast.
+    let threads = a.threads.unwrap_or_else(|| sys::perf_cores().min(4)).clamp(1, 64);
     let t0 = std::time::Instant::now();
     let whole_volume = root == vol.mount.as_bytes();
-    let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume });
+    let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume, map_min: if a.exact { 0 } else { a.map_min } });
     let st = &out.stats;
     let elapsed = t0.elapsed();
     let snapshots = snap.join().ok().flatten();
@@ -220,9 +230,9 @@ fn cmd_scan(a: &Args) -> i32 {
         format!("{{\"name\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
     }).collect();
     let partial = !out.unscanned.is_empty();
-    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{whole_volume},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"files_not_mapped\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{threads},\"entries_per_sec\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
+    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{whole_volume},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{threads},\"entries_per_sec\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
         esc(&String::from_utf8_lossy(&root)), query::full_sizes(&t.nodes[0]), query::unscanned_json(&t, 10),
-        st.skipped_other, st.skipped_dataless, st.clone_files, st.changed_clone_files, st.hard_link_names, st.extents, st.unmapped_files,
+        st.skipped_other, st.skipped_dataless, st.clone_files, st.changed_clone_files, st.hard_link_names, st.extents, st.small_not_mapped, st.unmapped_files,
         st.entries, st.dirs, elapsed.as_millis(), (st.entries as f64 / secs) as u64,
         query::volume_json(Some(&t), &vol, snapshots), top.join(","));
     if partial { 3 } else { 0 }
