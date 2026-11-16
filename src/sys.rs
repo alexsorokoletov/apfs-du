@@ -17,6 +17,7 @@ const ATTR_CMN_FLAGS: u32 = 0x0004_0000;
 const ATTR_CMN_FILEID: u32 = 0x0200_0000;
 const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+const ATTR_DIR_ENTRYCOUNT: u32 = 0x2;
 const ATTR_DIR_MOUNTSTATUS: u32 = 0x4;
 const ATTR_FILE_LINKCOUNT: u32 = 0x1;
 const ATTR_FILE_TOTALSIZE: u32 = 0x2;
@@ -43,7 +44,7 @@ pub const ENTRY_ATTRS: AttrList = AttrList {
     reserved: 0,
     commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FLAGS | ATTR_CMN_FILEID | ATTR_CMN_ERROR,
     volattr: 0,
-    dirattr: ATTR_DIR_MOUNTSTATUS,
+    dirattr: ATTR_DIR_ENTRYCOUNT | ATTR_DIR_MOUNTSTATUS,
     fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE,
     // No PRIVATESIZE here: it is slow (the kernel reads the extent tree) and it subtracts
     // blocks that snapshots hold. Sharing is found from physical extents (see `map_extents`).
@@ -61,6 +62,8 @@ pub struct Entry<'a> {
     pub fileid: u64,
     pub err: u32,
     pub mount: u32,
+    /// Number of entries of a directory. u32::MAX if the kernel did not give it.
+    pub entries: u32,
     pub nlink: u32,
     pub total: u64,
     pub alloc: u64,
@@ -82,7 +85,7 @@ pub fn parse_entry(b: &[u8], p: usize) -> (Entry<'_>, usize) {
     let mut o = p + 4;
     let (rc, rd, rf, rk) = (rd32(b, o), rd32(b, o + 8), rd32(b, o + 12), rd32(b, o + 16));
     o += 20;
-    let mut e = Entry::default();
+    let mut e = Entry { entries: u32::MAX, ..Entry::default() };
     if rc & ATTR_CMN_NAME != 0 {
         let off = rd32(b, o) as i32 as isize;
         let l = rd32(b, o + 4) as usize;
@@ -94,6 +97,7 @@ pub fn parse_entry(b: &[u8], p: usize) -> (Entry<'_>, usize) {
     if rc & ATTR_CMN_FLAGS != 0 { e.flags = rd32(b, o); o += 4; }
     if rc & ATTR_CMN_FILEID != 0 { e.fileid = rd64(b, o); o += 8; }
     if rc & ATTR_CMN_ERROR != 0 { e.err = rd32(b, o); o += 4; }
+    if rd & ATTR_DIR_ENTRYCOUNT != 0 { e.entries = rd32(b, o); o += 4; }
     if rd & ATTR_DIR_MOUNTSTATUS != 0 { e.mount = rd32(b, o); o += 4; }
     if rf & ATTR_FILE_LINKCOUNT != 0 { e.nlink = rd32(b, o); o += 4; }
     if rf & ATTR_FILE_TOTALSIZE != 0 { e.total = rd64(b, o); o += 8; }
@@ -209,3 +213,4 @@ impl ExtentReader {
 }
 
 impl Drop for ExtentReader { fn drop(&mut self) { unsafe { libc::close(self.fd); } } }
+

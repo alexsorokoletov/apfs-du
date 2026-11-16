@@ -196,6 +196,7 @@ fn unreadable_directory_is_reported_not_hidden() {
     std::fs::create_dir_all(format!("{dir}/ok")).unwrap();
     std::fs::create_dir_all(format!("{dir}/locked")).unwrap();
     std::fs::write(format!("{dir}/ok/f"), b"x").unwrap();
+    std::fs::write(format!("{dir}/locked/secret"), b"x").unwrap(); // an empty directory hides nothing
     Command::new("chmod").args(["000", &format!("{dir}/locked")]).status().unwrap();
     let (code, v) = run(&["scan", dir, "--no-cache"]);
     Command::new("chmod").args(["700", &format!("{dir}/locked")]).status().unwrap();

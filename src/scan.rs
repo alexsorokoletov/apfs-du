@@ -53,7 +53,8 @@ struct Member { key: u64, alloc: u64, aux: u64, private: u64, dir: u32, node: u3
 /// One physical run of blocks of an owner.
 struct Ext { key: u64, start: u64, blocks: u32 }
 
-struct Job { id: u32, parent: u32, path: Vec<u8>, name_len: usize }
+/// `expect`: entry count of the directory, known from the listing of its parent (u32::MAX = not known).
+struct Job { id: u32, parent: u32, path: Vec<u8>, name_len: usize, expect: u32 }
 
 #[derive(Default)]
 struct Local { nodes: Vec<(u32, Raw)>, names: Vec<u8>, members: Vec<Member>, exts: Vec<Ext>, mapped: HashSet<u64>, unread: Vec<(u32, i32)>, cname: Vec<u8>, st: Stats }
@@ -104,10 +105,13 @@ impl Local {
 }
 
 fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [u8]) {
-    let Job { id, parent, mut path, name_len } = job;
+    let Job { id, parent, mut path, name_len, expect } = job;
     let nm = { let s = path.len() - name_len; let n = path[s..].to_vec(); l.name(&n) };
     let mut me = raw(parent, nm, F_DIR);
     l.st.dirs += 1;
+    // An empty directory: no system call at all.
+    if expect == 0 { l.nodes.push((id, me)); return; }
+    let mut seen = 0u32;
     path.push(0);
     let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
     path.pop();
@@ -123,6 +127,7 @@ fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [
             Ok(n) => n,
             Err(e) => { me.flags |= F_UNREADABLE; l.unread.push((id, e)); break; }
         };
+        seen = seen.saturating_add(n as u32);
         let mut p = 0;
         for _ in 0..n {
             let (e, len) = sys::parse_entry(buf, p);
@@ -142,11 +147,13 @@ fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [
                 cp.extend_from_slice(&path);
                 if cp.last() != Some(&b'/') { cp.push(b'/'); }
                 cp.extend_from_slice(e.name);
-                stack.push(Job { id: cid, parent: id, path: cp, name_len: e.name.len() });
+                stack.push(Job { id: cid, parent: id, path: cp, name_len: e.name.len(), expect: e.entries });
             } else {
                 file(&e, id, fd, ctx, l, &mut me);
             }
         }
+        // All entries are read: do not make one more call only to get "end of directory".
+        if seen >= expect { break; }
     }
     unsafe { libc::close(fd) };
     l.nodes.push((id, me));
@@ -229,7 +236,7 @@ fn worker(ctx: &Ctx, background: bool) -> Local {
     if background { sys::set_background(); }
     let mut l = Local::default();
     let mut stack: Vec<Job> = Vec::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 64 * 1024]; // measured: a larger buffer gives no speed
     loop {
         let job = {
             let mut g = ctx.q.lock().unwrap();
@@ -262,7 +269,7 @@ fn worker(ctx: &Ctx, background: bool) -> Local {
 
 pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
     let ctx = Ctx {
-        q: Mutex::new(Queue { jobs: vec![Job { id: 0, parent: NONE, path: root.to_vec(), name_len: root.len() }], active: 0 }),
+        q: Mutex::new(Queue { jobs: vec![Job { id: 0, parent: NONE, path: root.to_vec(), name_len: root.len(), expect: u32::MAX }], active: 0 }),
         cv: Condvar::new(),
         waiting: AtomicUsize::new(0),
         next_id: AtomicU32::new(1),
