@@ -20,7 +20,7 @@ Copyright © 2026 Alex Sorokoletov. All rights reserved.
 | V9 | Query memory ≤ 20 MB | 1.8 MB | Pass |
 | V10 | No write other than the cache; cache ≤ 50 MB | Cache 11.5 MB. `fs_usage` check needs root | Cache pass; write trace not measured |
 | V11 | Agent use with `--help` only | Codex and opencode2: correct, 3 calls, about 1,300 output tokens | Pass |
-| V12 | CI | See the repository Actions page | See section 7 |
+| V12 | CI | GitHub Actions, arm64 macOS runner: fixture tests and delete test pass | Pass |
 
 ## 2. Accuracy
 
