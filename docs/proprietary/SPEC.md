@@ -1,6 +1,6 @@
 # apfs-du specification
 
-Version: 0.2 (2026-11-16). Status: implemented; see REPORT.md for measured results.
+Version: 0.3 (2026-11-16). Status: implemented; see REPORT.md for measured results.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -74,6 +74,7 @@ tool marks the `reclaimable` value of that node as an estimate.
 
 - Sub-commands: `scan`, `top`, `tree`, `explain <path>`, `diff`.
 - JSON output with a schema version. The order of the output is deterministic.
+- Output format (amendment 8): JSON for an agent or a pipe, text for a person in a terminal.
 - Limits that control output size: top-N, depth, minimum size.
 - A scan cache. Drill-down and diff queries read the cache and do not scan again.
 - `--help` is sufficient for an agent to use the tool with no other document.
@@ -196,3 +197,16 @@ These points changed after the spike and the first real scans. REPORT.md gives t
 6. Added command: `volume`.
 7. A small directory gives its sums to the parent and releases its record when the walk
    completes it, not at the end of the scan. The maximum thread count is 32.
+8. Output format. The order of the rules is:
+   1. `--json`, `--text` or `--format json|text`.
+   2. The environment variable `APFS_DU_FORMAT`.
+   3. JSON, if an agent runs the tool. The tool looks for these variables: `CLAUDECODE`,
+      `CODEX_SANDBOX`, `CODEX_THREAD_ID`, `OPENCODE`, `AI_AGENT`, `AGENT`, `CURSOR_AGENT`,
+      `GEMINI_CLI`.
+   4. JSON, if the output is not a terminal (a pipe or a file).
+   5. Text.
+   The text is a view of the JSON result: the same numbers, rounded, in decimal units. The JSON
+   path must not become slower or larger because of the text path.
+9. Version: `0.1.<commit count> (build <local build number>, <commit hash>)`. The script
+   `scripts/install.sh` installs the binary in `~/.local/bin`, and a `post-commit` hook runs it.
+10. Scan memory on the full Data volume is measured: 101.6 MB (V8 pass). See REPORT.md section 5.

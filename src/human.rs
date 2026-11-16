@@ -1,0 +1,160 @@
+//! Text output for people. It is a view of the JSON output: the same numbers, rounded.
+use serde_json::Value;
+use std::fmt::Write;
+
+/// Decimal units, like Finder and `df -H`.
+pub fn size(b: u64) -> String {
+    const U: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let (mut v, mut i) = (b as f64, 0);
+    while v >= 999.95 && i < U.len() - 1 { v /= 1000.0; i += 1; }
+    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
+}
+
+fn signed(d: i64) -> String { format!("{}{}", if d < 0 { "-" } else { "+" }, size(d.unsigned_abs())) }
+
+fn age(s: u64) -> String {
+    match s {
+        0..=89 => format!("{s} s"),
+        90..=5399 => format!("{} min", s / 60),
+        5400..=172_799 => format!("{} h", s / 3600),
+        _ => format!("{} days", s / 86400),
+    }
+}
+
+fn n(v: &Value, k: &str) -> u64 { v[k].as_u64().unwrap_or(0) }
+fn s<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
+
+/// "12.6 MB", or "4.2 – 12.6 MB"-like range when the value is not exact.
+fn reclaim(v: &Value) -> String {
+    let lo = n(v, "reclaimable");
+    match v["reclaimable_max"].as_u64() { Some(hi) if hi > lo => format!("{} to {}", size(lo), size(hi)), _ => size(lo) }
+}
+
+/// Name with "/" for a directory, flags, and the shared bytes.
+fn label(v: &Value, name: &str) -> String {
+    let mut t = name.to_string();
+    if s(v, "kind") == "dir" && !t.ends_with('/') { t.push('/'); }
+    if let Some(f) = v["flags"].as_array() {
+        let f: Vec<&str> = f.iter().filter_map(|x| x.as_str()).collect();
+        if !f.is_empty() { let _ = write!(t, "  [{}]", f.join(", ")); }
+    }
+    if n(v, "shared_outside") > 0 { let _ = write!(t, "  ({} shared outside)", size(n(v, "shared_outside"))); }
+    t
+}
+
+fn row(out: &mut String, v: &Value, name: &str) {
+    let _ = writeln!(out, "{:>11}  {:>9}  {}", size(n(v, "reclaimable")), size(n(v, "allocated")), label(v, name));
+}
+
+const HEAD: &str = "RECLAIMABLE  ALLOCATED  PATH\n";
+
+fn top(v: &Value, out: &mut String) {
+    let _ = writeln!(out, "{}   sorted by {}, scan is {} old", s(v, "base"), s(v, "by"), age(n(v, "scan_age_s")));
+    out.push_str(HEAD);
+    for it in v["items"].as_array().into_iter().flatten() { row(out, it, s(it, "path")); }
+    let _ = writeln!(out, "Shown: {} of {}", size(n(v, "shown")), size(n(v, "total")));
+}
+
+fn tree_rows(v: &Value, name: &str, depth: usize, out: &mut String) {
+    row(out, v, &format!("{}{}", "  ".repeat(depth), name));
+    let Some(ch) = v["children"].as_array() else { return };
+    for c in ch { tree_rows(c, s(c, "name"), depth + 1, out); }
+    if n(v, "omitted") > 0 || n(v, "other") > 0 {
+        let what = match n(v, "omitted") { 0 => "(small files and shared blocks)".to_string(), k => format!("({k} more items, small files, shared blocks)") };
+        let _ = writeln!(out, "{:>11}  {:>9}  {}{what}", size(n(v, "other")), "", "  ".repeat(depth + 1));
+    }
+}
+
+fn tree(v: &Value, out: &mut String) {
+    let _ = writeln!(out, "Sorted by {}, scan is {} old", s(v, "by"), age(n(v, "scan_age_s")));
+    out.push_str(HEAD);
+    tree_rows(v, s(v, "path"), 0, out);
+}
+
+fn notes(v: &Value, out: &mut String) {
+    for x in v["notes"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { let _ = writeln!(out, "Note: {x}"); }
+}
+
+fn volume_lines(v: &Value, out: &mut String) {
+    let _ = writeln!(out, "Volume {}: container {}, free {}, used by this volume {}, snapshots {}",
+        s(v, "mount"), size(n(v, "container_size")), size(n(v, "container_free")), size(n(v, "volume_used")),
+        v["snapshots"].as_i64().map_or("unknown".into(), |x| x.to_string()));
+    let r = &v["reconcile"];
+    if r.is_object() {
+        let _ = writeln!(out, "The scan explains {} of {}. Gap: {} ({}%) = {}.",
+            size(n(r, "scanned_max")), size(n(r, "volume_used_at_scan")), size(n(r, "gap")), r["gap_pct"], s(r, "gap_causes"));
+    }
+}
+
+fn scan(v: &Value, out: &mut String) {
+    let (root, sc) = (&v["root"], &v["scan"]);
+    let _ = writeln!(out, "Scanned {}: {} entries, {} directories, {:.1} s, {} thread(s)",
+        s(root, "path"), n(sc, "entries"), n(sc, "dirs"), n(sc, "elapsed_ms") as f64 / 1000.0, n(sc, "threads"));
+    let _ = writeln!(out, "Reclaimable  {}{}", reclaim(root), if root["exact"] == true { "" } else { "  (a range: see --help, NOTES)" });
+    let _ = writeln!(out, "Allocated    {}   (same as du)", size(n(root, "allocated")));
+    let _ = writeln!(out, "Logical      {}   in {} files", size(n(root, "logical")), n(root, "files"));
+    volume_lines(&v["volume"], out);
+    let un = &v["unscanned"];
+    if n(un, "count") > 0 {
+        let _ = writeln!(out, "Not read: {} paths. Give the terminal Full Disk Access to read them. First ones:", n(un, "count"));
+        for p in un["paths"].as_array().into_iter().flatten().take(5) { let _ = writeln!(out, "  {}  ({})", s(p, "path"), s(p, "reason")); }
+    }
+    let top = v["top"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    if !top.is_empty() {
+        out.push_str("Largest items:\n");
+        for it in top { let _ = writeln!(out, "{:>11}  {}", size(n(it, "reclaimable")), label(it, s(it, "name"))); }
+    }
+    if v["cache"].is_object() { out.push_str("Next: apfs-du top PATH, apfs-du tree PATH, apfs-du explain PATH\n"); }
+}
+
+fn explain(v: &Value, out: &mut String) {
+    let _ = writeln!(out, "{}", label(v, s(v, "path")));
+    let _ = writeln!(out, "Reclaimable     {}", reclaim(v));
+    let _ = writeln!(out, "Allocated       {}", size(n(v, "allocated")));
+    let _ = writeln!(out, "Logical         {}", size(n(v, "logical")));
+    if n(v, "files") > 1 { let _ = writeln!(out, "Files           {}", n(v, "files")); }
+    let live = &v["live"];
+    if live.is_object() {
+        if let Some(f) = live["frees_now"].as_u64() { let _ = writeln!(out, "Frees at once   {}", size(f)); }
+        if n(live, "links") > 1 { let _ = writeln!(out, "Hard links      {}", n(live, "links")); }
+        if n(live, "clones") > 1 { let _ = writeln!(out, "Clones          {}", n(live, "clones")); }
+    }
+    let src = s(v, "source");
+    if src == "cache" { let _ = writeln!(out, "Source          cache, scan is {} old", age(n(v, "scan_age_s"))); }
+    else if !src.is_empty() { let _ = writeln!(out, "Source          {src}"); }
+    notes(v, out);
+}
+
+fn diff(v: &Value, out: &mut String) {
+    let d = &v["delta"];
+    let _ = writeln!(out, "Change from {} to {}", s(&v["old"], "path"), s(&v["new"], "path"));
+    let _ = writeln!(out, "Reclaimable {}, allocated {}, logical {}, files {:+}",
+        signed(d["reclaimable"].as_i64().unwrap_or(0)), signed(d["allocated"].as_i64().unwrap_or(0)), signed(d["logical"].as_i64().unwrap_or(0)), d["files"].as_i64().unwrap_or(0));
+    let _ = writeln!(out, "{:>11}  {:>9}  {:>9}  PATH   (sorted by {})", "CHANGE", "OLD", "NEW", s(v, "by"));
+    for it in v["items"].as_array().into_iter().flatten() {
+        let st = s(it, "status");
+        let _ = writeln!(out, "{:>11}  {:>9}  {:>9}  {}{}", signed(it["delta"].as_i64().unwrap_or(0)), size(n(it, "old")), size(n(it, "new")),
+            label(it, s(it, "path")), if st.is_empty() || st == "changed" { String::new() } else { format!("  ({st})") });
+    }
+}
+
+/// Text for one JSON result of this tool. Text that is not such a result comes back unchanged.
+pub fn render(json: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return json.to_string() };
+    let mut out = String::new();
+    if let Some(e) = v["error"].as_str() {
+        let _ = writeln!(out, "error: {e}");
+        if let Some(h) = v["hint"].as_str() { let _ = writeln!(out, "hint: {h}"); }
+        return out;
+    }
+    match s(&v, "command") {
+        "scan" => scan(&v, &mut out),
+        "top" => top(&v, &mut out),
+        "tree" => tree(&v, &mut out),
+        "explain" => explain(&v, &mut out),
+        "diff" => diff(&v, &mut out),
+        "volume" => volume_lines(&v, &mut out),
+        _ => return json.to_string(),
+    }
+    out
+}

@@ -82,3 +82,8 @@ run also sets the git hooks path to `.githooks`. After that, each commit install
 - `14`: the number of commits. It goes up with each commit.
 - `build 3`: a local build number. It goes up with each run of the install script.
 - `bd9be83`: the commit. `-dirty` is added when the build had changes that were not committed.
+
+## Output format
+
+JSON when an agent or a pipe reads the output; text when a person runs the tool in a terminal.
+Force one with `--json`, `--text`, `--format json|text` or `APFS_DU_FORMAT`.

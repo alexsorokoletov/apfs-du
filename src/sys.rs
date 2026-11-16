@@ -129,7 +129,7 @@ pub fn errno_text(e: i32) -> String {
     match e {
         libc::EPERM => "operation not permitted (privacy protection; give Full Disk Access)".into(),
         libc::EACCES => "permission denied".into(),
-        libc::ENOENT => "not found (changed during scan)".into(),
+        libc::ENOENT => "not found".into(),
         libc::ENAMETOOLONG => "path too long".into(),
         libc::EMFILE | libc::ENFILE => "too many open files".into(),
         _ => format!("read error: {}", std::io::Error::from_raw_os_error(e)),

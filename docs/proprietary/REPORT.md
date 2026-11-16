@@ -127,6 +127,10 @@ Things that were measured and gave nothing: a larger read buffer, `openat` relat
   The memory is larger than the estimate because of the sharing records, which the test folders
   have few of (hundreds of thousands of clone files, hard-link names and extents on the full volume). A directory with a
   clone or hard-link record below it keeps its record until the end.
+- Text output (for a person in a terminal) is made from the JSON result. Cost on a cache of
+  316,308 entries: a default `top` uses 2.4 MB as JSON and 2.5 MB as text, both near 0 s. An
+  extreme query (`tree --depth 12 -n 1000`, 829 kB of JSON) uses 4.5 MB as JSON and 10.4 MB as
+  text, 0.01 s. The JSON path does not parse anything. The binary grew from 571 kB to 654 kB.
 - The scan reads metadata and block addresses only. It writes one cache file (owner-only, in
   `~/Library/Caches/apfs-du/`). `--no-cache` writes nothing.
 

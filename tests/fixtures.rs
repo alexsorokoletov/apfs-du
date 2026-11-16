@@ -335,3 +335,47 @@ fn version_has_commit_count_build_number_and_commit_hash() {
     assert!(count.parse::<u64>().is_ok() && build.parse::<u64>().is_ok(), "bad numbers: {v}");
     assert!(hash.len() >= 5, "no commit hash: {v}");
 }
+
+const AGENT_ENV: [&str; 8] = ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_THREAD_ID", "OPENCODE", "AI_AGENT", "AGENT", "CURSOR_AGENT", "GEMINI_CLI"];
+
+/// Runs the tool with a terminal as its output (`script` gives a pseudo-terminal), as a person does.
+fn in_terminal(args: &[&str], agent: Option<&str>) -> String {
+    scan();
+    let mut c = std::process::Command::new("/usr/bin/script");
+    c.args(["-q", "/dev/null", env!("CARGO_BIN_EXE_apfs-du")]).args(args).args(["--cache", CACHE]);
+    for v in AGENT_ENV { c.env_remove(v); }
+    c.env_remove("APFS_DU_FORMAT");
+    if let Some(a) = agent { c.env(a, "1"); }
+    c.stdin(std::process::Stdio::null());
+    String::from_utf8_lossy(&c.output().unwrap().stdout).to_string()
+}
+
+#[test]
+fn a_person_in_a_terminal_gets_text() {
+    let t = in_terminal(&["top", ROOT, "-n", "6"], None);
+    assert!(t.contains("RECLAIMABLE") && t.contains("67.1 MB") && t.contains("clones/"), "not text: {t}");
+    assert!(!t.contains("\"schema\""), "JSON in text output: {t}");
+}
+
+#[test]
+fn an_agent_in_a_terminal_gets_json() {
+    for var in ["CLAUDECODE", "CODEX_SANDBOX", "OPENCODE", "AI_AGENT"] {
+        let t = in_terminal(&["top", ROOT, "-n", "6"], Some(var));
+        // `script` writes control characters before the output.
+        let t = &t[t.find('{').unwrap_or(0)..];
+        let v: Value = serde_json::from_str(t.trim()).unwrap_or_else(|e| panic!("{var}: not JSON ({e}): {t}"));
+        assert_eq!(v["command"], "top");
+    }
+}
+
+#[test]
+fn format_options_win_over_detection() {
+    let (_, v) = run(&["top", ROOT, "--cache", CACHE, "--json"]);
+    assert_eq!(v["command"], "top");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_apfs-du")).args(["explain", &format!("{ROOT}/clones"), "--cache", CACHE, "--format", "text"]).output().unwrap();
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(t.contains("Reclaimable     67.1 MB"), "not text: {t}");
+    assert!(in_terminal(&["top", ROOT, "--json"], None).contains("\"schema\""));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_apfs-du")).args(["top", ROOT, "--format", "xml"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

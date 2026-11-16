@@ -1,5 +1,6 @@
 //! apfs-du: read-only APFS disk space analyzer for coding agents.
 //! Copyright © 2026 Alex Sorokoletov. All rights reserved.
+mod human;
 mod query;
 mod scan;
 mod sys;
@@ -14,7 +15,7 @@ const DATA: &str = "/System/Volumes/Data";
 /// Files that can share blocks are opened to read their extents only from this size.
 const MAP_MIN: u64 = 128 * 1024;
 
-const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk. Read-only. Output is JSON.
+const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk. Read-only.
 
 SIZES (bytes), for each file or directory:
   reclaimable      Bytes that become free if you delete the item. Use this number.
@@ -37,6 +38,11 @@ COMMANDS
                    two scans of the same PATH.
   volume [PATH]    Container size, free space, snapshots, and the gap between the scan
                    and the bytes the volume uses (gap = snapshots, purgeable, metadata).
+
+OUTPUT
+  JSON when an agent or a pipe reads the output. Text when a person runs the tool in
+  a terminal. To force one: --json, --text, --format json|text, or APFS_DU_FORMAT.
+  JSON has exact bytes. Text has rounded sizes in decimal units (1 MB = 1,000,000).
 
 OPTIONS
   -n N             Item limit (top: 10, tree: 10 for each directory, diff: 10).
@@ -71,8 +77,39 @@ Exit codes: 0 success, 1 error, 2 usage error, 3 partial scan (results are valid
 
 struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64 }
 
-fn usage(msg: &str) -> ! { println!("{{\"schema\":1,\"error\":{},\"hint\":\"run apfs-du --help\"}}", esc(msg)); std::process::exit(2) }
-fn fail(msg: &str) -> ! { println!("{{\"schema\":1,\"error\":{}}}", esc(msg)); std::process::exit(1) }
+/// True = text for a person. False = JSON.
+static TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Variables that coding agents set for the commands they run.
+const AGENT_ENV: [&str; 8] = ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_THREAD_ID", "OPENCODE", "AI_AGENT", "AGENT", "CURSOR_AGENT", "GEMINI_CLI"];
+
+/// Order: an option, then APFS_DU_FORMAT, then JSON for an agent or a pipe, then text.
+fn pick_format() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut want: Option<String> = std::env::var("APFS_DU_FORMAT").ok();
+    for (i, x) in args.iter().enumerate() {
+        match x.as_str() {
+            "--json" => want = Some("json".into()),
+            "--text" => want = Some("text".into()),
+            "--format" => want = args.get(i + 1).cloned(),
+            _ => {}
+        }
+    }
+    let text = match want.as_deref() {
+        Some("json") => false,
+        Some("text") => true,
+        Some(other) => usage(&format!("format {other} is not known. Use json or text")),
+        None => !AGENT_ENV.iter().any(|v| std::env::var_os(v).is_some()) && unsafe { libc::isatty(1) } == 1,
+    };
+    TEXT.store(text, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn emit(json: &str) {
+    if TEXT.load(std::sync::atomic::Ordering::Relaxed) { print!("{}", human::render(json)) } else { println!("{json}") }
+}
+
+fn usage(msg: &str) -> ! { emit(&format!("{{\"schema\":1,\"error\":{},\"hint\":\"run apfs-du --help\"}}", esc(msg))); std::process::exit(2) }
+fn fail(msg: &str) -> ! { emit(&format!("{{\"schema\":1,\"error\":{}}}", esc(msg))); std::process::exit(1) }
 
 fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim();
@@ -96,6 +133,8 @@ fn parse_args() -> Args {
             "-V" | "--version" => { println!("apfs-du {}", env!("APFS_DU_VERSION")); std::process::exit(0) }
             "-n" => a.n = Some(val("-n").parse().unwrap_or_else(|_| usage("-n needs a number"))),
             "--by" => a.by = Metric::parse(&val("--by")).unwrap_or_else(|| usage("--by needs reclaimable, allocated or logical")),
+            "--json" | "--text" => {}
+            "--format" => { val("--format"); }
             "--files" => a.files = true,
             "--depth" => a.depth = val("--depth").parse().unwrap_or_else(|_| usage("--depth needs a number")),
             "--min" => a.min = parse_size(&val("--min")).unwrap_or_else(|| usage("--min needs a size, for example 100M")),
@@ -246,11 +285,11 @@ fn cmd_scan(a: &Args) -> i32 {
         format!("{{\"name\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
     }).collect();
     let partial = !s.out.unscanned.is_empty();
-    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{},\"entries_per_sec\":{},\"backoffs\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
+    emit(&format!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{},\"entries_per_sec\":{},\"backoffs\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
         esc(&String::from_utf8_lossy(&s.root)), query::full_sizes(&t.nodes[0]), s.hdr.flags & tree::HEADER_VOLUME_ROOT != 0, query::unscanned_json(&t, 10),
         st.skipped_other, st.skipped_dataless, st.clone_files, st.changed_clone_files, st.hard_link_names, st.extents, st.small_not_mapped, st.unmapped_files,
         st.entries, st.dirs, s.elapsed.as_millis(), s.threads, (st.entries as f64 / secs) as u64, st.backoffs,
-        query::volume_json(Some(&t), &s.vol, s.snapshots), top.join(","));
+        query::volume_json(Some(&t), &s.vol, s.snapshots), top.join(",")));
     if partial { 3 } else { 0 }
 }
 
@@ -289,7 +328,7 @@ fn cmd_query(a: &Args) -> i32 {
         }
         (None, None) => unreachable!(),
     };
-    println!("{out}");
+    emit(&out);
     0
 }
 
@@ -307,7 +346,7 @@ fn cmd_diff(a: &Args) -> i32 {
     };
     let (ma, mb) = (Mapped::open(&old).unwrap_or_else(|e| fail(&e)), Mapped::open(&new).unwrap_or_else(|e| fail(&e)));
     let (ta, tb) = (ma.tree().unwrap_or_else(|e| fail(&e)), mb.tree().unwrap_or_else(|e| fail(&e)));
-    println!("{}", query::diff(&ta, &tb, 0, 0, a.n.unwrap_or(10).max(1), a.by));
+    emit(&query::diff(&ta, &tb, 0, 0, a.n.unwrap_or(10).max(1), a.by));
     0
 }
 
@@ -320,11 +359,12 @@ fn cmd_volume(a: &Args) -> i32 {
     let vol = sys::volume_info(&target).unwrap_or_else(|| fail("cannot read volume data"));
     let snaps = sys::snapshot_count(&vol.mount);
     let body = query::volume_json(t.as_ref(), &vol, snaps);
-    println!("{{\"schema\":1,\"command\":\"volume\",{}", &body[1..]);
+    emit(&format!("{{\"schema\":1,\"command\":\"volume\",{}", &body[1..]));
     0
 }
 
 fn main() {
+    pick_format();
     let a = parse_args();
     let code = match a.cmd.as_str() {
         "scan" => cmd_scan(&a),
