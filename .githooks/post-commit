@@ -1,0 +1,5 @@
+#!/bin/bash
+# Installs the binary of the new commit. Runs in the background: the commit does not wait.
+root="$(git rev-parse --show-toplevel)"
+mkdir -p "$root/target"
+nohup "$root/scripts/install.sh" > "$root/target/install.log" 2>&1 &

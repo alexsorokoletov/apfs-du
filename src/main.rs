@@ -93,7 +93,7 @@ fn parse_args() -> Args {
         let mut val = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
         match x.as_str() {
             "-h" | "--help" | "help" => { print!("{HELP}"); std::process::exit(0) }
-            "-V" | "--version" => { println!("apfs-du {}", env!("CARGO_PKG_VERSION")); std::process::exit(0) }
+            "-V" | "--version" => { println!("apfs-du {}", env!("APFS_DU_VERSION")); std::process::exit(0) }
             "-n" => a.n = Some(val("-n").parse().unwrap_or_else(|_| usage("-n needs a number"))),
             "--by" => a.by = Metric::parse(&val("--by")).unwrap_or_else(|| usage("--by needs reclaimable, allocated or logical")),
             "--files" => a.files = true,

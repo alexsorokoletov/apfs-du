@@ -323,3 +323,15 @@ fn small_directory_is_folded_into_its_parent_but_still_answerable() {
     assert_eq!(code, 0);
     assert_eq!(n(&t, "total"), du_bytes("plain/small"));
 }
+
+#[test]
+fn version_has_commit_count_build_number_and_commit_hash() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_apfs-du")).arg("--version").output().unwrap();
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // Example: "apfs-du 0.1.14 (build 3, bd9be83)" or "... bd9be83-dirty)".
+    let rest = v.strip_prefix("apfs-du 0.1.").unwrap_or_else(|| panic!("bad version: {v}"));
+    let (count, info) = rest.split_once(" (build ").unwrap_or_else(|| panic!("bad version: {v}"));
+    let (build, hash) = info.strip_suffix(')').and_then(|i| i.split_once(", ")).unwrap_or_else(|| panic!("bad version: {v}"));
+    assert!(count.parse::<u64>().is_ok() && build.parse::<u64>().is_ok(), "bad numbers: {v}");
+    assert!(hash.len() >= 5, "no commit hash: {v}");
+}

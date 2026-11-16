@@ -70,3 +70,15 @@ cargo test --test delete       # predicts the reclaim, deletes, compares with th
 - [Apple reference links](docs/apple/README.md)
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
+
+## Install and version
+
+`./scripts/install.sh` builds the release binary and installs it in `~/.local/bin`. The first
+run also sets the git hooks path to `.githooks`. After that, each commit installs the new binary
+(the `post-commit` hook; log in `target/install.log`).
+
+`apfs-du --version` prints, for example, `apfs-du 0.1.14 (build 3, bd9be83)`:
+
+- `14`: the number of commits. It goes up with each commit.
+- `build 3`: a local build number. It goes up with each run of the install script.
+- `bd9be83`: the commit. `-dirty` is added when the build had changes that were not committed.

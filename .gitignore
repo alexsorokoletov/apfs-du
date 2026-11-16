@@ -4,3 +4,4 @@
 *.apfsdu-cache
 /bench-results/
 .DS_Store
+.build-number
