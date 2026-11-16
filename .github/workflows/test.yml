@@ -1,0 +1,17 @@
+name: test
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "tests/**", "scripts/**", "Cargo.*", ".github/workflows/**"]
+jobs:
+  test:
+    runs-on: macos-15   # Apple silicon. macOS minutes cost 10x in a private repository.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build fixtures (APFS disk image, no sudo)
+        run: ./scripts/make-fixtures.sh
+      - name: Fixture tests
+        run: cargo test --test fixtures
+      - name: Delete test (predicted reclaim vs real free space)
+        run: cargo test --test delete -- --nocapture

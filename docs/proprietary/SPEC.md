@@ -1,6 +1,6 @@
 # apfs-du specification
 
-Version: 0.1 (2026-11-15). Status: approved scope, no code yet.
+Version: 0.2 (2026-11-16). Status: implemented; see REPORT.md for measured results.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -179,3 +179,18 @@ without `sudo purge`. The report must say so.
 - A short report with measured numbers: files for each second, speed ratio
   for each rival, CPU-seconds, peak memory, accuracy for each fixture, and
   the limits of the claim.
+
+## 10. Amendments (version 0.2)
+
+These points changed after the spike and the first real scans. REPORT.md gives the evidence.
+
+1. `reclaimable` does not come from the kernel private size. That value subtracts blocks that
+   snapshots hold, and it is slow. The tool reads physical extents and finds shared blocks by
+   address. The private size is shown as `frees_now` for one file.
+2. Exact values need a scan of a full volume. Other scans can give a range.
+3. Files below 128 KiB that can share blocks are not opened by default (`--exact` opens all).
+4. Directories below the file cutoff are folded into the parent in the cache. A query for one
+   of them is answered with a live read.
+5. Default thread count is 2, with a governor and utility priority, after the incident in
+   REPORT.md section 6.
+6. Added command: `volume`.

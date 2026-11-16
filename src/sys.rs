@@ -169,8 +169,9 @@ pub fn perf_cores() -> usize {
     if r == 0 && v > 0 { v as usize } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) }
 }
 
-/// Puts the calling thread at background QoS (efficiency cores).
-pub fn set_background() { unsafe { pthread_set_qos_class_self_np(0x09, 0); } }
+/// Sets the priority class of the calling thread. A scan is never at interactive priority:
+/// utility by default, background (efficiency cores, low I/O priority) on request.
+pub fn set_qos(background: bool) { unsafe { pthread_set_qos_class_self_np(if background { 0x09 } else { 0x11 }, 0); } }
 
 #[repr(C, packed(4))]
 struct Log2Phys { flags: u32, contigbytes: i64, devoffset: i64 }

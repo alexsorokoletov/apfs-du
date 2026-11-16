@@ -34,7 +34,7 @@ pub struct Options {
 }
 
 #[derive(Default)]
-pub struct Stats { pub entries: u64, pub dirs: u64, pub skipped_other: u32, pub skipped_dataless: u32, pub clone_files: u64, pub changed_clone_files: u64, pub hard_link_names: u64, pub extents: u64, pub unmapped_files: u64, pub small_not_mapped: u64 }
+pub struct Stats { pub entries: u64, pub dirs: u64, pub skipped_other: u32, pub skipped_dataless: u32, pub clone_files: u64, pub changed_clone_files: u64, pub hard_link_names: u64, pub extents: u64, pub unmapped_files: u64, pub small_not_mapped: u64, pub backoffs: u64 }
 
 pub struct ScanOut { pub nodes: Vec<Node>, pub names: Vec<u8>, pub unscanned: Vec<Unread>, pub stats: Stats }
 
@@ -116,7 +116,31 @@ struct Local { tid: u16, names: Vec<Vec<u8>>, hard_logical: Vec<(u64, u64)>, mem
 
 struct Queue { jobs: Vec<Job>, active: usize }
 
-struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, table: Table, min_file: u64, map_min: u64 }
+struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, table: Table, min_file: u64, map_min: u64, gov: Governor }
+
+/// Keeps the scan from loading the kernel when the kernel is slow.
+/// Each worker measures its wall time for each entry. When that time is much larger than the
+/// best time seen (cold cache, or the kernel file-system locks are busy), only worker 0
+/// continues. The other workers wait, and come back one at a time when the time is good again.
+struct Governor { threads: usize, allowed: AtomicUsize, best_ns: std::sync::atomic::AtomicU64, backoffs: std::sync::atomic::AtomicU64 }
+
+const GOV_WINDOW: u64 = 4096; // entries for each measurement
+const GOV_SLOW: u64 = 10; // back off above 10x the best time
+const GOV_FLOOR_NS: u64 = 50_000; // and only above 50 microseconds for each entry
+
+impl Governor {
+    fn report(&self, entries: u64, ns: u64) {
+        let cur = ns / entries.max(1);
+        let best = self.best_ns.fetch_min(cur, Ordering::Relaxed).min(cur);
+        if cur > best.saturating_mul(GOV_SLOW) && cur > GOV_FLOOR_NS {
+            if self.allowed.swap(1, Ordering::Relaxed) > 1 { self.backoffs.fetch_add(1, Ordering::Relaxed); }
+        } else if cur < best.saturating_mul(3) {
+            let a = self.allowed.load(Ordering::Relaxed);
+            if a < self.threads { self.allowed.store(a + 1, Ordering::Relaxed); }
+        }
+    }
+    fn parked(&self, tid: u16) -> bool { tid as usize >= self.allowed.load(Ordering::Relaxed) }
+}
 
 impl Local {
     fn name(&mut self, n: &[u8]) -> (u32, u16) {
@@ -295,11 +319,17 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
 }
 
 fn worker(ctx: &Ctx, tid: u16, background: bool) -> Local {
-    if background { sys::set_background(); }
+    sys::set_qos(background);
+    let (mut win_entries, mut win_ns) = (0u64, 0u64);
     let mut l = Local { tid, ..Local::default() };
     let mut stack: Vec<Job> = Vec::new();
     let mut buf = vec![0u8; 64 * 1024]; // measured: a larger buffer gives no speed
     loop {
+        // The governor told this worker to wait. Stop when all work is done.
+        while ctx.gov.parked(tid) {
+            { let g = ctx.q.lock().unwrap(); if g.active == 0 && g.jobs.is_empty() { ctx.cv.notify_all(); return l; } }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let job = {
             let mut g = ctx.q.lock().unwrap();
             loop {
@@ -313,7 +343,19 @@ fn worker(ctx: &Ctx, tid: u16, background: bool) -> Local {
         let Some(job) = job else { return l };
         stack.push(job);
         while let Some(j) = stack.pop() {
+            let (t0, e0) = (std::time::Instant::now(), l.st.entries);
             process(j, ctx, &mut l, &mut stack, &mut buf);
+            win_entries += l.st.entries - e0;
+            win_ns += t0.elapsed().as_nanos() as u64;
+            if win_entries >= GOV_WINDOW { ctx.gov.report(win_entries, win_ns); (win_entries, win_ns) = (0, 0); }
+            if ctx.gov.parked(tid) && !stack.is_empty() {
+                // Give all work back before the wait.
+                let mut g = ctx.q.lock().unwrap();
+                g.jobs.append(&mut stack);
+                drop(g);
+                ctx.cv.notify_all();
+                break;
+            }
             if stack.len() > 1 && ctx.waiting.load(Ordering::Relaxed) > 0 {
                 // Give the oldest half (nearest to the root, largest subtrees) to idle threads.
                 let half = stack.len() / 2;
@@ -338,6 +380,7 @@ pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
         table: Table::new(),
         min_file: opt.min_file,
         map_min: opt.map_min,
+        gov: Governor { threads: opt.threads.clamp(1, MAX_THREADS), allowed: AtomicUsize::new(opt.threads.clamp(1, MAX_THREADS)), best_ns: std::sync::atomic::AtomicU64::new(u64::MAX), backoffs: std::sync::atomic::AtomicU64::new(0) },
     };
     let threads = opt.threads.clamp(1, MAX_THREADS);
     let locals: Vec<Local> = std::thread::scope(|s| {
@@ -345,7 +388,10 @@ pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let count = ctx.next_id.load(Ordering::Relaxed) as usize;
-    build(ctx.table, locals, count, opt)
+    let backoffs = ctx.gov.backoffs.load(Ordering::Relaxed);
+    let mut out = build(ctx.table, locals, count, opt);
+    out.stats.backoffs = backoffs;
+    out
 }
 
 struct Owner { key: u64, first: u32, count: u32, expected: u32, kind: Kind, has_ext: bool, solo: u64 }

@@ -1,0 +1,141 @@
+# apfs-du report
+
+Date: 2026-11-16. Machine: MacBook Pro, Apple M1 Max (8 performance + 2 efficiency cores), macOS 27.2.1,
+APFS Data volume with FileVault, 789 GB used, 2 Time Machine local snapshots.
+
+Copyright © 2026 Alex Sorokoletov. All rights reserved.
+
+## 1. Result against the specification
+
+| # | Criterion | Result | Status |
+|---|---|---|---|
+| V1 | Clones counted one time | 64 MB + 10 clones: reclaimable 64 MB, logical 704 MB | Pass |
+| V2 | Reclaim number is true | 11 delete cases; worst error 0.55% on cases above 1 MB | Pass |
+| V3 | Hard links, sparse, compressed | Exact to the block size | Pass |
+| V4 | Agreement with `du` | 11 directories, difference 0 | Pass |
+| V5 | Full disk explained | Fixture volume: gap 0.09%. Real volume: gap 4.28% (33.8 GB) | Pass on fixture, fail on real disk |
+| V6 | Faster than the best rival | 4 threads: 3.32 s; `dua`: 3.21 s. Default 2 threads: 5.2 s | Fail |
+| V7 | CPU cost not above the best rival | 12.8 CPU-s; `dua` 25.2 CPU-s | Pass for CPU, wall time is not equal |
+| V8 | Scan memory ≤ 150 MB (5.5M inodes) | 176 MB measured; the last layout is not measured | Not shown |
+| V9 | Query memory ≤ 20 MB | 1.8 MB | Pass |
+| V10 | No write other than the cache; cache ≤ 50 MB | Cache 11.5 MB. `fs_usage` check needs root | Cache pass; write trace not measured |
+| V11 | Agent use with `--help` only | Codex and opencode2: correct, 3 calls, about 1,300 output tokens | Pass |
+| V12 | CI | See the repository Actions page | See section 7 |
+
+## 2. Accuracy
+
+Delete test (`tests/delete.rs`): the tool predicts the reclaim for a path, the test deletes the path,
+and `df` on the closed disk image gives the real change.
+
+| Case | Predicted | Real | Error |
+|---|---|---|---|
+| One clone of five | 0 | 0 | 0 |
+| Plain directory | 6,701,056 | 6,737,920 | 0.55% |
+| One of two hard-link names | 0 | 0 | 0 |
+| The last hard-link name | 4,194,304 | 4,194,304 | 0 |
+| All clones together | 4,194,304 | 4,194,304 | 0 |
+| Clone with a partner in a different directory | 0 | 4,096 | 4 KiB |
+| The last owner after that | 6,291,456 | 6,291,456 | 0 |
+| Sparse file | 1,064,960 | 1,064,960 | 0 |
+| Compressed file | 73,728 | 73,728 | 0 |
+| Changed clone, one side | 2,097,152 | 2,105,344 | 0.39% |
+| Changed clone, the last owner | 8,388,608 | 8,388,608 | 0 |
+
+The small errors are file system metadata (directory records, extent records).
+
+Real Data volume (one scan): 5,492,799 entries, 730,949 directories. The scan found
+753.4 to 754.7 GB that files own. The volume uses 789.35 GB. The gap is 33.8 GB (4.28%).
+Known causes: 2 snapshots, 183 directories that only root can read, file system metadata.
+The tool prints this gap; it does not hide it.
+
+## 3. Findings about APFS that changed the design
+
+1. `ATTR_CMNEXT_PRIVATESIZE` subtracts blocks that a snapshot holds. On a Mac with Time Machine,
+   old files report 0. It tells "bytes that come back at once", not "bytes this file owns".
+   The tool shows it as `frees_now` in `explain FILE`.
+2. That attribute is also slow in a bulk read, and it increases lock contention.
+3. `fcntl(F_LOG2PHYS_EXT)` gives physical block addresses with no root and no content read.
+   Equal addresses are shared blocks. This makes changed clones exact.
+4. To open a file costs a kernel vnode. The kernel holds 263,168 vnodes on this machine. For this
+   reason only files of 128 KiB and larger that can share blocks are opened (`--exact` opens all).
+5. The clone flag stays on a file after its partner is deleted. Large media libraries are an
+   example: most of their bytes looked "possibly shared" before the extent read, and are owned by one file.
+
+## 4. Speed
+
+Directory with 1,329,168 entries, warm cache, `hyperfine`, 5 runs each, apfs-du at 4 threads:
+
+| Tool | Wall | CPU (user + system) | Memory |
+|---|---|---|---|
+| apfs-du, 4 threads | 3.32 s | 12.8 s | 84 MB |
+| dua | 3.21 s | 25.2 s | 23 MB |
+| dust | 6.65 s | n/a | 511 MB |
+| du | 17.35 s | 16.9 s | 5 MB |
+
+The memory value for apfs-du is from the layout before the last memory change.
+
+Thread scaling, same directory (two passes, values agree to 2%):
+
+| Threads | 1 | 2 | 3 | 4 | 6 | 8 | 10 |
+|---|---|---|---|---|---|---|---|
+| Wall, s | 9.4 | 5.2 | 4.0 | 3.5 | 3.8 | 4.0 | 4.4 |
+| CPU, s | 9.2 | 10.2 | 11.7 | 13.3 | 21.6 | 29.8 | 38.6 |
+
+Above 4 threads the kernel locks give no more speed. The default is 2 threads (see section 6).
+
+True wording of the speed claim: "equal to the fastest tool (within 4%) at 4 threads, with about
+half its CPU time; 5 times faster than `du`. The default of 2 threads is 1.6 times slower than
+`dua` and uses 40% of its CPU time."
+
+"ARM optimized" means: native arm64 build, bulk attribute calls, link-time optimization, and
+a thread count from measurement. The limit is kernel time (user time is 2% of the total).
+Vector instructions do not help here.
+
+Things that were measured and gave nothing: a larger read buffer, `openat` relative to the parent,
+`FSOPT_NOINMEMUPDATE`, more than 4 threads.
+
+## 5. Memory and writes
+
+- Query: 1.8 MB peak, near 0 s, from a cache that is mapped into memory.
+- Cache: 11.5 MB for the full volume. Directories smaller than 1 MiB are folded into their
+  parent; a question about one of them gets a live answer.
+- Scan: 293 MB with the first layout, 176 MB with the second. The third layout (smaller records,
+  no large name buffers) is not measured on the full volume, because of the incident in section 6.
+- The scan reads metadata and block addresses only. It writes one cache file (owner-only, in
+  `~/Library/Caches/apfs-du/`). `--no-cache` writes nothing.
+
+## 6. Incident: kernel panic during tests
+
+On 2026-11-16 at 01:12 the Mac had a kernel panic: "userspace watchdog timeout: no successful
+checkins from WindowServer in 120 seconds". At that time a test ran two full-volume scans, one
+after the other, with 4 threads. The first of them took 135 s with 125 s of kernel time; a normal
+run is 27 s. Memory was not exhausted (about 19 GB free).
+
+Probable cause, not proven: the scan loaded the kernel file-system locks and the vnode cache
+(730k directories against a limit of 263k vnodes), and WindowServer could not do its own file work.
+A kernel trace needs root, which was not available.
+
+Changes after the incident:
+- Default 2 threads (was 4).
+- Scan threads run at utility priority; `--background` uses the efficiency cores.
+- A governor measures the wall time for each entry. If it is 10 times the best value and above
+  50 microseconds, only one thread continues until the time is good again. The scan output shows
+  `backoffs`.
+- No full-volume scan was run after the incident. One guarded run is planned with the owner.
+
+## 7. Limits
+
+- Exact values need a scan of a full volume. A scan of a directory gives a range for files that
+  can share blocks with files outside it.
+- Files below 128 KiB that can share blocks are not mapped by default; they go into the range
+  (about 1.3 GB of 789 GB on this disk). `--exact` maps them.
+- A file that shares fewer blocks than 128 KiB with a small clone set can be counted too high
+  by that amount.
+- Space that snapshots hold is not assigned to snapshots one by one (needs root). The volume
+  command prints the total gap.
+- Directories that only root can read are listed as unscanned.
+- Purgeable space is not reported as its own number.
+- No cold-cache benchmark of the real disk (needs `sudo purge`).
+- One APFS volume for each scan. Mount points of other volumes are listed and not entered.
+- Dataless (cloud) directories are not entered, because a listing can start a download.
+- Not measured: memory of the last layout on a full volume; a write trace with `fs_usage`.

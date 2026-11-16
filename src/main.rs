@@ -47,7 +47,7 @@ OPTIONS
   --cache FILE     Cache file to write or read. Default: ~/Library/Caches/apfs-du/.
   --no-cache       scan: write nothing to disk.
   --min-file SIZE  scan: files smaller than this are summed, not listed (default 1M).
-  --threads N      scan: worker threads (default 4; more gives no speed, only CPU cost).
+  --threads N      scan: worker threads (default 2; 4 is faster but loads the kernel).
   --background     scan: low priority, on the efficiency cores.
   --exact          scan: read the block addresses of all files that can share blocks
                    (default: only files of 128K and larger; smaller ones give a range).
@@ -193,8 +193,10 @@ fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>) -> Scanned {
     let vol = sys::volume_info(&root).unwrap_or_default();
     let mount = vol.mount.clone();
     let snap = if snapshots_known.is_none() { Some(std::thread::spawn(move || sys::snapshot_count(&mount))) } else { None };
-    // Measured: above 4 threads the kernel locks give no more speed and the CPU cost grows fast.
-    let threads = a.threads.unwrap_or_else(|| sys::perf_cores().min(4)).clamp(1, 64);
+    // Measured on an M1 Max, 1.3M entries: 1 thread 9.4 s, 2 threads 5.2 s, 4 threads 3.5 s,
+    // 8 threads 4.0 s. Above 2 threads the kernel file-system locks start to contend, and
+    // that load is also on all other programs. The default stays at 2.
+    let threads = a.threads.unwrap_or_else(|| sys::perf_cores().min(2)).clamp(1, 64);
     let whole_volume = root == vol.mount.as_bytes();
     let t0 = std::time::Instant::now();
     let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume, map_min: if a.exact { 0 } else { a.map_min } });
@@ -244,10 +246,10 @@ fn cmd_scan(a: &Args) -> i32 {
         format!("{{\"name\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
     }).collect();
     let partial = !s.out.unscanned.is_empty();
-    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{},\"entries_per_sec\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
+    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{},\"entries_per_sec\":{},\"backoffs\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
         esc(&String::from_utf8_lossy(&s.root)), query::full_sizes(&t.nodes[0]), s.hdr.flags & tree::HEADER_VOLUME_ROOT != 0, query::unscanned_json(&t, 10),
         st.skipped_other, st.skipped_dataless, st.clone_files, st.changed_clone_files, st.hard_link_names, st.extents, st.small_not_mapped, st.unmapped_files,
-        st.entries, st.dirs, s.elapsed.as_millis(), s.threads, (st.entries as f64 / secs) as u64,
+        st.entries, st.dirs, s.elapsed.as_millis(), s.threads, (st.entries as f64 / secs) as u64, st.backoffs,
         query::volume_json(Some(&t), &s.vol, s.snapshots), top.join(","));
     if partial { 3 } else { 0 }
 }

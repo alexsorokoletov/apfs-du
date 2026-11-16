@@ -1,8 +1,72 @@
 # apfs-du
 
-Read-only disk space analyzer for macOS APFS, made for coding agents.
-It tells an agent how many bytes come back when a path is deleted.
+Read-only disk space analyzer for macOS APFS, made for coding agents (Claude Code, opencode, Codex).
+It tells an agent how many bytes come back when a path is deleted, with the APFS rules applied:
+clones, hard links, sparse files, compressed files, dataless (cloud) files, and snapshots.
 
-Status: specification only. See [docs/proprietary/SPEC.md](docs/proprietary/SPEC.md).
+Rust, native arm64. Output is JSON. The tool never deletes or changes files.
+
+## Why not `du`
+
+| Case on APFS | `du` says | True value |
+|---|---|---|
+| 64 MB file with 10 clones, in one directory | 704 MB | 64 MB come back |
+| One clone of that set | 64 MB | 0 bytes come back |
+| Directory with 1 of 4 hard-link names | 8 MB | 0 bytes come back |
+| Two clones, 4 MB changed in one, both deleted | 32 MB | 20 MB come back |
+
+`apfs-du` reads the physical block addresses of files that can share blocks. Blocks with the same
+address are the same blocks. A block comes back only when all its owners are deleted.
+
+## Use
+
+```
+cargo build --release          # binary: target/release/apfs-du
+apfs-du scan                   # full Data volume (exact values). Or: apfs-du scan DIR
+apfs-du top ~ -n 15            # 15 largest items below ~ that do not overlap
+apfs-du tree ~/Library --depth 2
+apfs-du explain ~/Library/Caches
+apfs-du diff                   # what changed between the last two scans
+apfs-du volume                 # container, snapshots, and the gap the scan cannot explain
+apfs-du --help                 # the full interface; sufficient for an agent
+```
+
+`top`, `tree`, `explain` and `diff` read the scan cache (about 12 MB for a 5.5M-entry volume) and
+answer in milliseconds.
+
+## Sizes
+
+- `reclaimable`: bytes that come back if you delete the item. Use this number.
+- `reclaimable_max`: upper limit, when the value is a range.
+- `allocated`: the same as `du`.
+- `logical`: apparent size.
+- `shared_outside`: bytes also used by clones or hard links outside the item.
+
+Values are exact for a scan of a full volume. A scan of one directory cannot see clone partners
+outside it, so it can give a range.
+
+## Load on the machine
+
+A large scan loads the kernel file-system locks for all programs. The defaults are careful:
+2 threads, utility priority, and a governor that drops to 1 thread when the kernel gets slow.
+`--background` uses the efficiency cores. Read the incident note in
+[docs/proprietary/REPORT.md](docs/proprietary/REPORT.md) before you use `--threads 4` or more on a
+full volume.
+
+## Tests
+
+```
+./scripts/make-fixtures.sh     # APFS disk image with clone, hard-link, sparse, compressed cases (no sudo)
+cargo test --test fixtures     # 22 tests; expected numbers come from the fixture definition and from du
+cargo test --test delete       # predicts the reclaim, deletes, compares with the real free-space change
+./scripts/bench.sh DIR         # compare with du, GNU du, dust, dua
+```
+
+## Documents
+
+- [Specification](docs/proprietary/SPEC.md)
+- [Report: measured numbers and limits](docs/proprietary/REPORT.md)
+- [Spike results: what the kernel returns](docs/proprietary/spike-results.md)
+- [Apple reference links](docs/apple/README.md)
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
