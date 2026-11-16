@@ -16,7 +16,7 @@ Copyright © 2026 Alex Sorokoletov. All rights reserved.
 | V5 | Full disk explained | Fixture volume: gap 0.09%. Real volume: gap 4.28% (33.8 GB) | Pass on fixture, fail on real disk |
 | V6 | Faster than the best rival | 4 threads: 3.32 s; `dua`: 3.21 s. Default 2 threads: 5.2 s | Fail |
 | V7 | CPU cost not above the best rival | 12.8 CPU-s; `dua` 25.2 CPU-s | Pass for CPU, wall time is not equal |
-| V8 | Scan memory ≤ 150 MB (5.5M inodes) | 176 MB measured with the second layout; estimate for the fourth layout is 25 to 45 MB (section 5) | Not measured on the full volume |
+| V8 | Scan memory ≤ 150 MB (5.5M inodes) | 101.6 MB measured on the full Data volume (fourth layout, section 5) | Pass |
 | V9 | Query memory ≤ 20 MB | 1.8 MB | Pass |
 | V10 | No write other than the cache; cache ≤ 50 MB | Cache 11.5 MB. `fs_usage` check needs root | Cache pass; write trace not measured |
 | V11 | Agent use with `--help` only | Codex and opencode2: correct, 3 calls, about 1,300 output tokens | Pass |
@@ -120,7 +120,13 @@ Things that were measured and gave nothing: a larger read buffer, `openat` relat
   | Synthetic, 70,100 small directories | 80,100 | 9.4 MB | 4.5 MB |
 
   `tests/memory.rs` is the guard: at most 16 bytes for each small directory (measured 0 to 4).
-  Estimate for the full volume: 25 to 45 MB. It is not measured.
+  The estimate for the full volume was 25 to 45 MB. The estimate was wrong.
+- Full Data volume, measured with the fourth layout (1 thread, `--background`, machine idle):
+  5,515,845 entries, 738,195 directories, 127.7 s, 57.2 CPU-seconds, peak memory 101.6 MB,
+  cache 12.1 MB, 0 governor back-offs, gap 4.46%. The machine stayed responsive.
+  The memory is larger than the estimate because of the sharing records, which the test folders
+  have few of (hundreds of thousands of clone files, hard-link names and extents on the full volume). A directory with a
+  clone or hard-link record below it keeps its record until the end.
 - The scan reads metadata and block addresses only. It writes one cache file (owner-only, in
   `~/Library/Caches/apfs-du/`). `--no-cache` writes nothing.
 
