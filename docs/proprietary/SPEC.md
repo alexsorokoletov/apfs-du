@@ -218,3 +218,7 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     - A cache file that the caller names with `--cache` is used as it is, unless the caller
       also gives `--max-age`.
     `scan` tells the time for which queries use the cache (`cache.fresh_for_s`).
+12. A query with no scan. If no cache covers the path, `top`, `tree` and `explain` scan the path
+    first and say so (`scanned`). `explain` of one file reads only that file. A query never
+    starts a scan of a full volume: the caller must run `scan`. `APFS_DU_CACHE_DIR` sets
+    another cache directory; the owner and mode checks stay.

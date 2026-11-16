@@ -177,6 +177,7 @@ pub fn render(json: &str) -> String {
     }
     let r = &v["rescanned"];
     if r.is_object() { let _ = writeln!(out, "The cache was {} old (limit {}): scanned again in {:.1} seconds.", age(n(r, "old_age_s")), age(n(r, "max_age_s")), n(r, "scan_ms") as f64 / 1000.0); }
+    if v["scanned"].is_object() { let _ = writeln!(out, "No scan of this path was in the cache: scanned in {:.1} seconds.", n(&v["scanned"], "scan_ms") as f64 / 1000.0); }
     let st = &v["stale"];
     if st.is_object() { let _ = writeln!(out, "Warning: this scan is {} old. Deleted or new files are not in it. {}", age(n(st, "age_s")), s(st, "hint")); }
     match s(&v, "command") {

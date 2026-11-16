@@ -94,3 +94,5 @@ Force one with `--json`, `--text`, `--format json|text` or `APFS_DU_FORMAT`.
 scan the path again first and say so. `--max-age 5m`, `--max-age 0` or `--max-age never` change
 the limit. A scan of a full volume is not started again automatically: you get a warning with
 the age.
+If no scan covers the path, a query scans it first. A query never starts a scan of a full
+volume: run `apfs-du scan` for that.

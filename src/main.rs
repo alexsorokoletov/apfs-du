@@ -29,7 +29,7 @@ SIZES (bytes), for each file or directory:
   APFS rules applied: clones, hard links, sparse, compressed and dataless (cloud) files.
 
 COMMANDS
-  scan [PATH]      Walk PATH and save a cache. Do this first. Default PATH is the whole
+  scan [PATH]      Walk PATH and save a cache (12 MB for a full disk). Default PATH is the whole
                    disk (/System/Volumes/Data; "/" means the same). Prints a summary.
   top [PATH]       The N largest items below PATH that do not overlap. Large directories
                    are split until no directory is larger than total/N.
@@ -53,6 +53,7 @@ OPTIONS
   --depth D        tree: levels below PATH (default 2).
   --min SIZE       tree: hide items smaller than SIZE (example: 100M).
   --cache FILE     Cache file to write or read. Default: ~/Library/Caches/apfs-du/.
+                   APFS_DU_CACHE_DIR sets another directory.
   --no-cache       scan: write nothing to disk.
   --max-age AGE    top, tree, explain: scan again if the cache is older (default 60s).
   --min-file SIZE  scan: files smaller than this are summed, not listed (default 1M).
@@ -63,6 +64,8 @@ OPTIONS
 
 NOTES
   top, tree and explain read the cache of the last scan. Each result has scan_age_s.
+  If no scan covers PATH, they scan PATH first ("scanned" in the result). They do not
+  start a scan of a full volume: run scan for that.
   If the cache is older than 60 seconds, they scan PATH again first ("rescanned" in
   the result). Change the limit with --max-age (30s, 5m, 0 = always, never).
   A scan of a full volume is not started again: the result has "stale" with the age.
@@ -183,6 +186,8 @@ fn home() -> Option<PathBuf> {
 }
 
 fn cache_dir() -> PathBuf {
+    // APFS_DU_CACHE_DIR: another directory for the caches. The same owner and mode checks apply.
+    if let Some(d) = std::env::var_os("APFS_DU_CACHE_DIR").filter(|d| !d.is_empty()) { return PathBuf::from(d); }
     home().unwrap_or_else(|| fail("cannot find the home directory; give --cache FILE or --no-cache")).join("Library/Caches/apfs-du")
 }
 
@@ -322,11 +327,32 @@ fn run_query(a: &Args, t: &Tree, i: u32, path: Option<&[u8]>, source: &str) -> S
 fn cmd_query(a: &Args) -> i32 {
     let path = a.pos.first().map(|s| canon(s));
     if a.cmd == "explain" && path.is_none() { usage("explain needs a PATH"); }
-    let cpath = match &a.cache { Some(c) => c.clone(), None => find_cache(path.as_deref()).unwrap_or_else(|e| fail(&e)) };
+    let mut note = String::new();
+    let cpath = match &a.cache {
+        Some(c) => c.clone(),
+        None => find_cache(path.as_deref()).unwrap_or_else(|e| match &path {
+            // No scan covers the path: scan it now. Not a full volume: that scan is long and
+            // loads the machine, so the caller must ask for it.
+            Some(p) if Path::new(std::ffi::OsStr::from_bytes(p)).is_dir() && sys::volume_info(p).is_some_and(|v| v.mount.as_bytes() != &p[..]) => {
+                let s = run_scan(p.clone(), a, None);
+                let c = default_cache(&s.root);
+                secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e));
+                save(&s.tree(), &c);
+                note = format!("\"scanned\":{{\"reason\":\"no scan of this path was in the cache\",\"scan_ms\":{}}},", s.elapsed.as_millis());
+                c
+            }
+            Some(p) if a.cmd == "explain" && !Path::new(std::ffi::OsStr::from_bytes(p)).is_dir() => {
+                // One file needs no scan.
+                let l = query::live(p).unwrap_or_else(|e| fail(&e));
+                emit(&query::explain_live(p, &l, -1).unwrap_or_else(|e| fail(&e)));
+                std::process::exit(0)
+            }
+            _ => fail(&e),
+        }),
+    };
     let mut m = Mapped::open(&cpath).unwrap_or_else(|e| fail(&e));
     // The cache is too old: scan again, or tell the reader. A cache file that the caller
     // names is used as it is, unless the caller also gives --max-age.
-    let mut note = String::new();
     let old = { let t = m.tree().unwrap_or_else(|e| fail(&e)); (query::age(&t), t.root.to_vec(), t.hdr) };
     if let Some(max) = a.max_age.filter(|&max| old.0 > max && (a.cache.is_none() || a.max_age_set)) {
         if old.2.flags & tree::HEADER_VOLUME_ROOT != 0 {

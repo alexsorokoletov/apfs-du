@@ -419,3 +419,32 @@ fn an_old_scan_of_a_full_volume_gives_a_warning_and_no_new_scan() {
     assert!(v["rescanned"].is_null() && v["stale"]["age_s"].as_u64().unwrap() >= 1, "{v}");
     assert_eq!(v["command"], "top");
 }
+
+#[test]
+fn a_query_with_no_scan_scans_the_path_first() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/noscanfx");
+    let caches = concat!(env!("CARGO_MANIFEST_DIR"), "/target/noscan-caches");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(caches);
+    std::fs::create_dir_all(format!("{dir}/sub")).unwrap();
+    std::fs::write(format!("{dir}/sub/big.bin"), vec![7u8; 2 << 20]).unwrap();
+    let q = |args: &[&str]| -> (i32, Value) {
+        let out = Command::new(BIN).args(args).env("APFS_DU_CACHE_DIR", caches).output().unwrap();
+        (out.status.code().unwrap(), serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout))))
+    };
+    // No scan before this: the query makes one, says so, and gives the answer.
+    let (code, v) = q(&["tree", dir]);
+    assert_eq!(code, 0);
+    assert!(v["scanned"]["scan_ms"].is_u64() && v["command"] == "tree" && n(&v, "allocated") >= 2 << 20, "{v}");
+    // The next query uses the cache.
+    let (_, v) = q(&["top", dir]);
+    assert!(v["scanned"].is_null() && v["rescanned"].is_null(), "{v}");
+    // One file needs no scan.
+    let _ = std::fs::remove_dir_all(caches);
+    let (code, v) = q(&["explain", &format!("{dir}/sub/big.bin")]);
+    assert!(code == 0 && n(&v, "allocated") >= 2 << 20, "{v}");
+    // A full volume is never scanned by a query.
+    let (code, v) = q(&["top", VOL]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("apfs-du scan"), "{v}");
+    assert!(!std::path::Path::new(caches).exists() || std::fs::read_dir(caches).unwrap().count() == 0);
+}
