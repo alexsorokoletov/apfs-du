@@ -104,7 +104,7 @@ fn kind_of(key: u64) -> Kind { if key & HARD_KEY != 0 { Kind::Hard } else if key
 /// One name of an owner of blocks. An owner is a hard-linked file, a set of pure clones, or one file.
 /// The kind is in the top bits of `key`. The record is small because a disk can have millions.
 /// `a`: Hard, Pure = number of names or clones the owner has; File = node ID of the file (or NONE).
-/// `b`: File = blocks the kernel calls private; other kinds = 0.
+/// `b`: File = blocks the kernel calls private; Hard = 1 if the file is also a clone; Pure = 0.
 struct Member { key: u64, dir: u32, a: u32, alloc_blocks: u32, b: u32 }
 
 /// One physical run of blocks of an owner.
@@ -329,7 +329,8 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
         l.st.hard_link_names += 1;
         let key = e.fileid | HARD_KEY;
         if can_share && big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
-        l.members.push(Member { key, dir, a: e.nlink, alloc_blocks: ab, b: 0 });
+        // b = 1: the file is also one of a set of clones, and the clone count of the set includes it.
+        l.members.push(Member { key, dir, a: e.nlink, alloc_blocks: ab, b: (can_share && e.refcnt > 1) as u32 });
         me.flags |= F_MEMBER;
         l.hard_logical.push((key, e.total));
         (n_reclaim, n_shared) = (0, e.alloc); // one name alone frees nothing
@@ -454,7 +455,7 @@ pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
     out
 }
 
-struct Owner { key: u64, first: u32, count: u32, expected: u32, kind: Kind, has_ext: bool, solo: u64 }
+struct Owner { key: u64, first: u32, count: u32, expected: u32, kind: Kind, has_ext: bool, solo: u64, hard_clone: bool }
 
 /// Counts, for each directory above a set of members, how many members are below it.
 struct Walker { stamp: Vec<u32>, cnt: Vec<u32>, visited: Vec<u32>, gen: u32 }
@@ -508,7 +509,7 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
         let mut j = i;
         while j < members.len() && members[j].key == members[i].key { j += 1; }
         let kind = kind_of(members[i].key);
-        owners.push(Owner { key: members[i].key, first: i as u32, count: (j - i) as u32, expected: if kind == Kind::File { 1 } else { members[i].a }, kind, has_ext: false, solo: 0 });
+        owners.push(Owner { key: members[i].key, first: i as u32, count: (j - i) as u32, expected: if kind == Kind::File { 1 } else { members[i].a }, kind, has_ext: false, solo: 0, hard_clone: kind == Kind::Hard && members[i].b != 0 });
         i = j;
     }
     // 4. Physical runs, sorted by address. Two threads can map the same owner: remove the copies.
@@ -585,7 +586,12 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
     let mut keys: Vec<(&Vec<u32>, &u64)> = sets.iter().collect();
     keys.sort_unstable();
     for (set, &bytes) in keys {
-        let needed: u32 = set.iter().map(|&o| owners[o as usize].expected).sum();
+        let mut needed: u32 = set.iter().map(|&o| owners[o as usize].expected).sum();
+        // A hard-linked file that is also a clone is counted two times: by its names, and as one
+        // of the clones in the count of the clone set. Remove the second count.
+        if set.iter().any(|&o| owners[o as usize].kind == Kind::Pure) {
+            needed -= set.iter().filter(|&&o| owners[o as usize].hard_clone).count() as u32;
+        }
         let soft = !whole && set.iter().any(|&o| owners[o as usize].kind == Kind::File);
         w.count(&raw, set.iter().flat_map(|&o| { let o = &owners[o as usize]; members[o.first as usize..(o.first + o.count) as usize].iter().map(|m| m.dir) }));
         for &d in &w.visited {

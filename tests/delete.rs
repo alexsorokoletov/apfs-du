@@ -58,12 +58,17 @@ mkdir -p $R/hl/sub; rnd $R/hl/h.bin 4; ln $R/hl/h.bin $R/hl/sub/h2.bin
 mkdir $R/mod; rnd $R/mod/a.bin 8; cp -c $R/mod/a.bin $R/mod/b.bin
 dd if=/dev/urandom of=$R/mod/b.bin bs=1m count=2 conv=notrunc 2>/dev/null
 mkdir -p $R/x/dirA $R/x/dirB; rnd $R/x/dirA/x.bin 4; cp -c $R/x/dirA/x.bin $R/x/dirB/x.bin; rnd $R/x/dirB/own.bin 2
+mkdir -p $R/hc/sub; rnd $R/hc/v.bin 4; ln $R/hc/v.bin $R/hc/sub/v2.bin; cp -c $R/hc/v.bin $R/hc/copy.bin
+mkdir -p $R/hc2/sub; rnd $R/hc2/v.bin 4; ln $R/hc2/v.bin $R/hc2/sub/v2.bin; cp -c $R/hc2/v.bin $R/hc2/copy.bin
 mkdir $R/sparse; mkfile -n 200m $R/sparse/s.bin; dd if=/dev/urandom of=$R/sparse/s.bin bs=1m count=1 conv=notrunc 2>/dev/null
 mkdir $R/comp target/del-src; perl -e 'print "the quick brown fox jumps over the lazy dog\n" x 190650' > target/del-src/t.txt
 ditto --hfsCompression target/del-src/t.txt $R/comp/t.txt; rm -rf target/del-src
 "#);
     // (path, expected bytes from the fixture definition; None = a range is expected)
-    let cases: [(&str, Option<u64>); 11] = [
+    let cases: [(&str, Option<u64>); 14] = [
+        ("hc", Some(4 * MB)),                // a hard-linked file (2 names) and its clone, all together
+        ("hc2/copy.bin", Some(0)),           // the clone alone: the hard-linked file holds the blocks
+        ("hc2", Some(4 * MB)),               // the two names of the last owner
         ("clones/c1.bin", Some(0)),          // one clone of five: nothing
         ("plain", None),                     // plain files: all allocated blocks
         ("hl/sub", Some(0)),                 // one of two hard-link names: nothing

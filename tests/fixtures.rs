@@ -448,3 +448,19 @@ fn a_query_with_no_scan_scans_the_path_first() {
     assert!(code == 1 && v["error"].as_str().unwrap().contains("apfs-du scan"), "{v}");
     assert!(!std::path::Path::new(caches).exists() || std::fs::read_dir(caches).unwrap().count() == 0);
 }
+
+#[test]
+fn a_cache_of_another_volume_does_not_answer_for_a_volume_mounted_below_it() {
+    let caches = concat!(env!("CARGO_MANIFEST_DIR"), "/target/xvol-caches");
+    let _ = std::fs::remove_dir_all(caches);
+    let q = |args: &[&str]| -> Value {
+        let out = Command::new(BIN).args(args).env("APFS_DU_CACHE_DIR", caches).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)))
+    };
+    // The parent directory of the mount point is on the main disk. Its scan stops at the mount.
+    let parent = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/..");
+    q(&["scan", &format!("{}/target", std::fs::canonicalize(parent).unwrap().display()), "--threads", "1"]);
+    let v = q(&["top", ROOT]);
+    assert!(v["scanned"].is_object(), "answered from the cache of the other volume: {v}");
+    assert!(n(&v, "total") > 100 << 20, "{v}");
+}

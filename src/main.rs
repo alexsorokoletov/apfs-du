@@ -213,6 +213,8 @@ fn default_cache(root: &[u8]) -> PathBuf {
 /// Finds the cache that covers `path` (the most specific root; then the newest).
 fn find_cache(path: Option<&[u8]>) -> Result<PathBuf, String> {
     let mut best: Option<((usize, u64), PathBuf)> = None;
+    // A scan stops at mount points. A cache of another volume does not hold this path.
+    let mount = path.and_then(sys::volume_info).map(|v| v.mount);
     if let Ok(rd) = std::fs::read_dir(cache_dir()) {
         for e in rd.flatten() {
             let p = e.path();
@@ -220,7 +222,7 @@ fn find_cache(path: Option<&[u8]>) -> Result<PathBuf, String> {
             let Ok(m) = Mapped::open(&p) else { continue };
             let Ok(t) = m.tree() else { continue };
             let rank = match path {
-                Some(q) if !t.covers(q) => continue,
+                Some(q) if !t.covers(q) || mount.as_ref().is_some_and(|m| m.as_bytes() != t.mount) => continue,
                 Some(_) => (if t.root == DATA.as_bytes() { 0 } else { t.root.len() }, t.hdr.scanned_at),
                 None => (0, t.hdr.scanned_at),
             };
