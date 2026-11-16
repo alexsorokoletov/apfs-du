@@ -170,7 +170,7 @@ fn tree_obeys_depth_and_limits() {
     let ch = v["children"].as_array().unwrap();
     assert_eq!(ch.len(), 3);
     assert!(ch.iter().all(|c| c.get("children").is_none()));
-    assert!(n(&v, "omitted") >= 4);
+    assert!(n(&v, "omitted") >= 3);
     let (_, v2) = run(&["tree", ROOT, "--depth", "2", "--cache", CACHE]);
     let plain = v2["children"].as_array().unwrap().iter().find(|c| c["name"] == "plain").unwrap();
     assert!(plain["children"].as_array().unwrap().iter().any(|c| c["name"] == "big.bin"));
@@ -302,4 +302,24 @@ fn v5_scan_explains_the_bytes_the_volume_uses() {
     let pct = rec["gap_pct"].as_f64().unwrap();
     assert!(pct.abs() < 2.0, "gap {pct}% : {rec}");
     assert_eq!(n(rec, "scanned_min"), n(rec, "scanned_max"));
+}
+
+#[test]
+fn small_directory_is_folded_into_its_parent_but_still_answerable() {
+    scan();
+    // "compressed" has 73,728 bytes: below the 1M limit, so it has no node in the cache.
+    let (_, v) = run(&["tree", ROOT, "--depth", "1", "-n", "50", "--cache", CACHE]);
+    let ch = v["children"].as_array().unwrap();
+    assert!(ch.iter().all(|c| c["name"] != "compressed"));
+    // Its bytes are not lost: they are in the total of the parent.
+    let listed: u64 = ch.iter().map(|c| n(c, "reclaimable")).sum();
+    assert_eq!(n(&v, "other"), n(&v, "reclaimable") - listed);
+    assert!(n(&v, "other") >= du_bytes("compressed"));
+    // A question about it gets a live answer.
+    let e = explain("compressed");
+    assert_eq!(e["source"], "live");
+    assert_eq!(n(&e, "allocated"), du_bytes("compressed"));
+    let (code, t) = run(&["top", &format!("{ROOT}/plain/small"), "-n", "3", "--cache", CACHE]);
+    assert_eq!(code, 0);
+    assert_eq!(n(&t, "total"), du_bytes("plain/small"));
 }

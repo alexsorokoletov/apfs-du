@@ -3,7 +3,8 @@
 //! Values for a directory D:
 //! - `alloc`: allocated bytes, counted like `du` (each clone in full, a hard-linked file one time).
 //! - `reclaim`: bytes that become free when D is deleted and no snapshot holds them.
-//! - `uncertain`: more bytes that possibly become free (only in a scan that is not a full volume).
+//! - `uncertain`: more bytes that possibly become free (files that were not mapped, or a scan
+//!   that is not a full volume).
 //! - `shared_out`: bytes in D that files outside D also use (clones, hard links).
 //!
 //! How sharing is found:
@@ -16,12 +17,14 @@
 use crate::sys::{self, Entry, ExtentReader};
 use crate::tree::{Node, Unread, F_CLONE, F_COMPRESSED, F_DATALESS, F_DIR, F_FILE, F_HARDLINK, F_OTHER_VOLUME, F_SPARSE, F_UNREADABLE};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 pub struct Options {
     pub threads: usize,
     pub background: bool,
+    /// Files with fewer allocated bytes get no node of their own. Directories below this size
+    /// (with nothing special in them) are also folded into their parent.
     pub min_file: u64,
     /// The scan root is the root of a volume: all owners of a block are in the scan.
     pub whole_volume: bool,
@@ -39,16 +42,68 @@ const NONE: u32 = u32::MAX;
 const HARD_KEY: u64 = 1 << 63;
 const PURE_KEY: u64 = 1 << 62;
 const BLOCK: u64 = 4096;
+/// Internal flag: this node, or a node below it, must stay in the result (not read, other volume, ...).
+const F_KEEP: u16 = 1 << 9;
+/// The bits above hold the index of the thread whose buffer has the name.
+const TID_SHIFT: u16 = 10;
+const FLAG_MASK: u16 = (1 << 9) - 1;
+const MAX_THREADS: usize = 1 << (16 - TID_SHIFT);
+const NAME_BITS: u32 = 20;
+const NAME_CHUNK: usize = 1 << NAME_BITS;
 
+#[derive(Clone, Copy)]
 struct Raw { parent: u32, name_off: u32, logical: u64, alloc: u64, reclaim: u64, uncertain: u64, shared_out: u64, files: u32, name_len: u16, flags: u16 }
 
 fn raw(parent: u32, name: (u32, u16), flags: u16) -> Raw { Raw { parent, name_off: name.0, logical: 0, alloc: 0, reclaim: 0, uncertain: 0, shared_out: 0, files: 0, name_len: name.1, flags } }
 
+/// Node table that all threads write to. Each node ID is written one time, by one thread, so
+/// there is no per-thread copy to merge. Memory comes in chunks when IDs reach them.
+struct Table { chunks: Vec<AtomicPtr<Raw>> }
+
+const CH_BITS: usize = 14;
+const CH: usize = 1 << CH_BITS;
+
+impl Table {
+    fn new() -> Table { Table { chunks: (0..(1usize << 32 >> CH_BITS)).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect() } }
+    fn slot(&self, i: usize) -> *mut Raw {
+        let c = &self.chunks[i >> CH_BITS];
+        let mut p = c.load(Ordering::Acquire);
+        if p.is_null() {
+            let layout = std::alloc::Layout::array::<Raw>(CH).unwrap();
+            // Zero = an empty slot (flags 0).
+            let fresh = unsafe { std::alloc::alloc_zeroed(layout) } as *mut Raw;
+            assert!(!fresh.is_null(), "out of memory");
+            match c.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => p = fresh,
+                Err(other) => { unsafe { std::alloc::dealloc(fresh as *mut u8, layout) }; p = other; }
+            }
+        }
+        unsafe { p.add(i & (CH - 1)) }
+    }
+    /// Safety: each ID is written by exactly one thread, and read only after all threads end.
+    fn put(&self, id: u32, r: Raw) { unsafe { self.slot(id as usize).write(r) } }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        let layout = std::alloc::Layout::array::<Raw>(CH).unwrap();
+        for c in &self.chunks { let p = c.load(Ordering::Relaxed); if !p.is_null() { unsafe { std::alloc::dealloc(p as *mut u8, layout) } } }
+    }
+}
+
+impl std::ops::Index<usize> for Table { type Output = Raw; fn index(&self, i: usize) -> &Raw { unsafe { &*self.slot(i) } } }
+impl std::ops::IndexMut<usize> for Table { fn index_mut(&mut self, i: usize) -> &mut Raw { unsafe { &mut *self.slot(i) } } }
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { Hard, Pure, File }
 
+fn kind_of(key: u64) -> Kind { if key & HARD_KEY != 0 { Kind::Hard } else if key & PURE_KEY != 0 { Kind::Pure } else { Kind::File } }
+
 /// One name of an owner of blocks. An owner is a hard-linked file, a set of pure clones, or one file.
-struct Member { key: u64, alloc: u64, aux: u64, private: u64, dir: u32, node: u32, expected: u32, kind: Kind }
+/// The kind is in the top bits of `key`. The record is small because a disk can have millions.
+/// `a`: Hard, Pure = number of names or clones the owner has; File = node ID of the file (or NONE).
+/// `b`: File = blocks the kernel calls private; other kinds = 0.
+struct Member { key: u64, dir: u32, a: u32, alloc_blocks: u32, b: u32 }
 
 /// One physical run of blocks of an owner.
 struct Ext { key: u64, start: u64, blocks: u32 }
@@ -57,19 +112,24 @@ struct Ext { key: u64, start: u64, blocks: u32 }
 struct Job { id: u32, parent: u32, path: Vec<u8>, name_len: usize, expect: u32 }
 
 #[derive(Default)]
-struct Local { nodes: Vec<(u32, Raw)>, names: Vec<u8>, members: Vec<Member>, exts: Vec<Ext>, mapped: HashSet<u64>, unread: Vec<(u32, i32)>, cname: Vec<u8>, st: Stats }
+struct Local { tid: u16, names: Vec<Vec<u8>>, hard_logical: Vec<(u64, u64)>, members: Vec<Member>, exts: Vec<Ext>, mapped: HashSet<u64>, unread: Vec<(u32, i32)>, cname: Vec<u8>, st: Stats }
 
 struct Queue { jobs: Vec<Job>, active: usize }
 
-struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, min_file: u64, map_min: u64 }
+struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, table: Table, min_file: u64, map_min: u64 }
 
 impl Local {
     fn name(&mut self, n: &[u8]) -> (u32, u16) {
-        let off = self.names.len() as u32;
+        // Names go into 1 MB chunks: no large buffer that doubles when it grows.
         let n = &n[..n.len().min(u16::MAX as usize)];
-        self.names.extend_from_slice(n);
+        if self.names.last().map_or(true, |c| c.len() + n.len() > NAME_CHUNK) { self.names.push(Vec::with_capacity(NAME_CHUNK)); }
+        let ci = self.names.len() - 1;
+        let c = &mut self.names[ci];
+        let off = ((ci as u32) << NAME_BITS) | c.len() as u32;
+        c.extend_from_slice(n);
         (off, n.len() as u16)
     }
+    fn flags(&self, f: u16) -> u16 { f | (self.tid << TID_SHIFT) }
     /// Reads the physical extents of one file. Returns (mapped bytes, private bytes now).
     fn map(&mut self, dirfd: i32, e: &Entry, key: u64, want_private: bool) -> Option<(u64, u64)> {
         self.cname.clear();
@@ -107,25 +167,25 @@ impl Local {
 fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [u8]) {
     let Job { id, parent, mut path, name_len, expect } = job;
     let nm = { let s = path.len() - name_len; let n = path[s..].to_vec(); l.name(&n) };
-    let mut me = raw(parent, nm, F_DIR);
+    let mut me = raw(parent, nm, l.flags(F_DIR));
     l.st.dirs += 1;
     // An empty directory: no system call at all.
-    if expect == 0 { l.nodes.push((id, me)); return; }
+    if expect == 0 { ctx.table.put(id, me); return; }
     let mut seen = 0u32;
     path.push(0);
     let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
     path.pop();
     if fd < 0 {
-        me.flags |= F_UNREADABLE;
+        me.flags |= F_UNREADABLE | F_KEEP;
         l.unread.push((id, sys::errno()));
-        l.nodes.push((id, me));
+        ctx.table.put(id, me);
         return;
     }
     loop {
         let n = match sys::read_dir_bulk(fd, buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) => { me.flags |= F_UNREADABLE; l.unread.push((id, e)); break; }
+            Err(e) => { me.flags |= F_UNREADABLE | F_KEEP; l.unread.push((id, e)); break; }
         };
         seen = seen.saturating_add(n as u32);
         let mut p = 0;
@@ -138,9 +198,9 @@ fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [
                 let skip = if e.mount & 0x3 != 0 { l.st.skipped_other += 1; F_OTHER_VOLUME } else if e.flags & sys::SF_DATALESS != 0 { l.st.skipped_dataless += 1; F_DATALESS } else { 0 };
                 if skip != 0 || e.err != 0 {
                     let nm = l.name(e.name);
-                    let mut flags = F_DIR | skip;
+                    let mut flags = l.flags(F_DIR | F_KEEP | skip);
                     if e.err != 0 { flags |= F_UNREADABLE; l.unread.push((cid, e.err as i32)); }
-                    l.nodes.push((cid, raw(id, nm, flags)));
+                    ctx.table.put(cid, raw(id, nm, flags));
                     continue;
                 }
                 let mut cp = Vec::with_capacity(path.len() + 1 + e.name.len() + 1);
@@ -156,7 +216,7 @@ fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [
         if seen >= expect { break; }
     }
     unsafe { libc::close(fd) };
-    l.nodes.push((id, me));
+    ctx.table.put(id, me);
 }
 
 #[inline]
@@ -166,9 +226,9 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
         let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
         let nm = l.name(e.name);
         l.unread.push((id, e.err as i32));
-        let mut r = raw(dir, nm, F_FILE | F_UNREADABLE);
+        let mut r = raw(dir, nm, l.flags(F_FILE | F_UNREADABLE));
         r.files = 1;
-        l.nodes.push((id, r));
+        ctx.table.put(id, r);
         return;
     }
     let reg = e.typ == sys::VREG;
@@ -180,6 +240,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
     let big = e.alloc >= ctx.map_min;
     let keep = e.alloc >= ctx.min_file;
     let node = if keep { ctx.next_id.fetch_add(1, Ordering::Relaxed) } else { NONE };
+    let ab = e.alloc.div_ceil(BLOCK).min(u32::MAX as u64) as u32;
     let mut flags = F_FILE;
     // Values of the file node alone: (reclaim, uncertain, shared_out).
     let (mut n_reclaim, mut n_uncertain, mut n_shared) = (e.alloc, 0, 0);
@@ -188,7 +249,8 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
         l.st.hard_link_names += 1;
         let key = e.fileid | HARD_KEY;
         if can_share && big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
-        l.members.push(Member { key, alloc: e.alloc, aux: e.total, private: 0, dir, node, expected: e.nlink, kind: Kind::Hard });
+        l.members.push(Member { key, dir, a: e.nlink, alloc_blocks: ab, b: 0 });
+        l.hard_logical.push((key, e.total));
         (n_reclaim, n_shared) = (0, e.alloc); // one name alone frees nothing
     } else {
         me.logical += e.total;
@@ -198,17 +260,17 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
             l.st.clone_files += 1;
             let key = (e.cloneid & !(HARD_KEY | PURE_KEY)) | PURE_KEY;
             if big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
-            l.members.push(Member { key, alloc: e.alloc, aux: 0, private: 0, dir, node, expected: e.refcnt, kind: Kind::Pure });
+            l.members.push(Member { key, dir, a: e.refcnt, alloc_blocks: ab, b: 0 });
             (n_reclaim, n_shared) = (0, e.alloc);
         } else if can_share {
             flags |= F_CLONE;
             l.st.changed_clone_files += 1;
-            match if big { l.map(dirfd, e, e.fileid, true) } else { None } {
+            match if big { l.map(dirfd, e, e.fileid & !(HARD_KEY | PURE_KEY), true) } else { None } {
                 Some((mapped, private)) => {
                     // Bytes outside the data extents (extended attributes, resource fork) are private.
                     let rem = e.alloc.saturating_sub(mapped);
                     me.reclaim += rem;
-                    l.members.push(Member { key: e.fileid, alloc: e.alloc, aux: rem, private, dir, node, expected: 1, kind: Kind::File });
+                    l.members.push(Member { key: e.fileid & !(HARD_KEY | PURE_KEY), dir, a: node, alloc_blocks: ab, b: (private / BLOCK).min(u32::MAX as u64) as u32 });
                     (n_reclaim, n_shared) = (rem, e.alloc - rem); // the extent pass moves owned bytes to reclaim
                 }
                 None => {
@@ -226,15 +288,15 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
         if dataless { flags |= F_DATALESS; }
         if e.ext & sys::EF_IS_SPARSE != 0 { flags |= F_SPARSE; }
         let nm = l.name(e.name);
-        let mut r = raw(dir, nm, flags);
+        let mut r = raw(dir, nm, l.flags(flags));
         (r.logical, r.alloc, r.reclaim, r.uncertain, r.shared_out, r.files) = (e.total, e.alloc, n_reclaim, n_uncertain, n_shared, 1);
-        l.nodes.push((node, r));
+        ctx.table.put(node, r);
     }
 }
 
-fn worker(ctx: &Ctx, background: bool) -> Local {
+fn worker(ctx: &Ctx, tid: u16, background: bool) -> Local {
     if background { sys::set_background(); }
-    let mut l = Local::default();
+    let mut l = Local { tid, ..Local::default() };
     let mut stack: Vec<Job> = Vec::new();
     let mut buf = vec![0u8; 64 * 1024]; // measured: a larger buffer gives no speed
     loop {
@@ -273,26 +335,27 @@ pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
         cv: Condvar::new(),
         waiting: AtomicUsize::new(0),
         next_id: AtomicU32::new(1),
+        table: Table::new(),
         min_file: opt.min_file,
         map_min: opt.map_min,
     };
+    let threads = opt.threads.clamp(1, MAX_THREADS);
     let locals: Vec<Local> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..opt.threads.max(1)).map(|_| s.spawn(|| worker(&ctx, opt.background))).collect();
+        let hs: Vec<_> = (0..threads).map(|t| { let c = &ctx; s.spawn(move || worker(c, t as u16, opt.background)) }).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    build(locals, ctx.next_id.load(Ordering::Relaxed) as usize, opt.whole_volume)
+    let count = ctx.next_id.load(Ordering::Relaxed) as usize;
+    build(ctx.table, locals, count, opt)
 }
 
 struct Owner { key: u64, first: u32, count: u32, expected: u32, kind: Kind, has_ext: bool, solo: u64 }
 
-/// Adds `bytes` of one group of owners to each directory above a member.
-/// A directory that holds all names of all owners gets the bytes as reclaimable
-/// (`certain`) or uncertain (the rest). Other directories get them as shared with outside.
+/// Counts, for each directory above a set of members, how many members are below it.
 struct Walker { stamp: Vec<u32>, cnt: Vec<u32>, visited: Vec<u32>, gen: u32 }
 
 impl Walker {
     fn new(n: usize) -> Walker { Walker { stamp: vec![0; n], cnt: vec![0; n], visited: Vec::new(), gen: 0 } }
-    fn count(&mut self, raw: &[Raw], dirs: impl Iterator<Item = u32>) {
+    fn count(&mut self, raw: &Table, dirs: impl Iterator<Item = u32>) {
         self.gen += 1;
         self.visited.clear();
         for dir in dirs {
@@ -307,52 +370,57 @@ impl Walker {
     }
 }
 
-fn build(locals: Vec<Local>, count: usize, whole: bool) -> ScanOut {
+fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) -> ScanOut {
+    let whole = opt.whole_volume;
     let mut st = Stats::default();
-    // 1. Merge the per-thread results into one table, indexed by node ID.
-    let mut raw: Vec<Raw> = Vec::with_capacity(count);
-    raw.resize_with(count, || self::raw(NONE, (0, 0), 0));
-    let mut names: Vec<u8> = Vec::with_capacity(locals.iter().map(|l| l.names.len()).sum());
+    // 1. Collect the per-thread lists. The names stay in the per-thread buffers.
+    locals.sort_by_key(|l| l.tid);
     let mut members: Vec<Member> = Vec::with_capacity(locals.iter().map(|l| l.members.len()).sum());
     let mut exts: Vec<Ext> = Vec::with_capacity(locals.iter().map(|l| l.exts.len()).sum());
     let mut unread: Vec<(u32, i32)> = Vec::new();
+    let mut names: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut hard_logical: Vec<(u64, u64)> = Vec::new();
     for mut l in locals {
-        let base = names.len() as u32;
-        names.append(&mut l.names);
-        for (id, mut r) in l.nodes.drain(..) { r.name_off += base; raw[id as usize] = r; }
-        members.append(&mut l.members);
-        exts.append(&mut l.exts);
+        hard_logical.append(&mut l.hard_logical);
+        members.append(&mut l.members); l.members.shrink_to_fit();
+        exts.append(&mut l.exts); l.exts.shrink_to_fit();
         unread.append(&mut l.unread);
+        names.push(std::mem::take(&mut l.names));
         st.entries += l.st.entries; st.dirs += l.st.dirs; st.skipped_other += l.st.skipped_other; st.skipped_dataless += l.st.skipped_dataless;
-        st.clone_files += l.st.clone_files; st.changed_clone_files += l.st.changed_clone_files; st.hard_link_names += l.st.hard_link_names; st.unmapped_files += l.st.unmapped_files; st.small_not_mapped += l.st.small_not_mapped;
+        st.clone_files += l.st.clone_files; st.changed_clone_files += l.st.changed_clone_files; st.hard_link_names += l.st.hard_link_names;
+        st.unmapped_files += l.st.unmapped_files; st.small_not_mapped += l.st.small_not_mapped;
     }
+    raw[0].parent = NONE;
     // 2. Sum directories upward. A child ID is always larger than its parent ID.
     for i in (1..count).rev() {
-        if raw[i].flags & F_DIR == 0 { continue; }
-        let p = raw[i].parent as usize;
-        if p >= count { continue; }
-        let (l, a, r, u, f) = (raw[i].logical, raw[i].alloc, raw[i].reclaim, raw[i].uncertain, raw[i].files);
-        let pr = &mut raw[p];
-        pr.logical += l; pr.alloc += a; pr.reclaim += r; pr.uncertain += u; pr.files = pr.files.saturating_add(f);
+        let r = raw[i];
+        if r.flags & F_UNREADABLE != 0 { raw[r.parent as usize].flags |= F_KEEP; }
+        if r.flags & F_DIR == 0 { continue; }
+        let pr = &mut raw[r.parent as usize];
+        pr.logical += r.logical; pr.alloc += r.alloc; pr.reclaim += r.reclaim; pr.uncertain += r.uncertain; pr.files = pr.files.saturating_add(r.files);
+        pr.flags |= r.flags & F_KEEP;
     }
     // 3. Owners of shared blocks.
-    members.sort_unstable_by_key(|m| (m.key, m.dir, m.node));
+    members.sort_unstable_by_key(|m| (m.key, m.dir, m.a));
+    hard_logical.sort_unstable();
+    hard_logical.dedup_by_key(|h| h.0);
     let mut owners: Vec<Owner> = Vec::new();
     let mut i = 0;
     while i < members.len() {
         let mut j = i;
         while j < members.len() && members[j].key == members[i].key { j += 1; }
-        owners.push(Owner { key: members[i].key, first: i as u32, count: (j - i) as u32, expected: members[i].expected, kind: members[i].kind, has_ext: false, solo: 0 });
+        let kind = kind_of(members[i].key);
+        owners.push(Owner { key: members[i].key, first: i as u32, count: (j - i) as u32, expected: if kind == Kind::File { 1 } else { members[i].a }, kind, has_ext: false, solo: 0 });
         i = j;
     }
     // 4. Physical runs, sorted by address. Two threads can map the same owner: remove the copies.
     exts.sort_unstable_by_key(|e| (e.key, e.start));
     exts.dedup_by(|b, a| a.key == b.key && a.start == b.start);
-    let mut runs: Vec<(u64, u64, u32)> = Vec::with_capacity(exts.len());
+    let mut runs: Vec<(u64, u32, u32)> = Vec::with_capacity(exts.len());
     for e in &exts {
         if let Ok(o) = owners.binary_search_by_key(&e.key, |o| o.key) {
             owners[o].has_ext = true;
-            runs.push((e.start, e.start + e.blocks as u64, o as u32));
+            runs.push((e.start, e.blocks, o as u32));
         }
     }
     st.extents = runs.len() as u64;
@@ -365,16 +433,24 @@ fn build(locals: Vec<Local>, count: usize, whole: bool) -> ScanOut {
     let (mut k, mut pos) = (0usize, 0u64);
     loop {
         if active.is_empty() { if k == runs.len() { break; } pos = runs[k].0; }
-        while k < runs.len() && runs[k].0 <= pos { if runs[k].1 > pos { active.push((runs[k].1, runs[k].2)); } k += 1; }
+        while k < runs.len() && runs[k].0 <= pos {
+            let end = runs[k].0 + runs[k].1 as u64;
+            if end > pos { active.push((end, runs[k].2)); }
+            k += 1;
+        }
         let mut next = active.iter().map(|a| a.0).min().unwrap_or(pos);
         if k < runs.len() { next = next.min(runs[k].0); }
         if next > pos && !active.is_empty() {
-            cur.clear();
-            cur.extend(active.iter().map(|a| a.1));
-            cur.sort_unstable();
-            cur.dedup();
             let bytes = (next - pos) * BLOCK;
-            if cur.len() == 1 { owners[cur[0] as usize].solo += bytes; } else { *sets.entry(cur.clone()).or_insert(0) += bytes; }
+            if active.len() == 1 {
+                owners[active[0].1 as usize].solo += bytes;
+            } else {
+                cur.clear();
+                cur.extend(active.iter().map(|a| a.1));
+                cur.sort_unstable();
+                cur.dedup();
+                if cur.len() == 1 { owners[cur[0] as usize].solo += bytes; } else { *sets.entry(cur.clone()).or_insert(0) += bytes; }
+            }
         }
         pos = next;
         active.retain(|a| a.0 > pos);
@@ -384,20 +460,28 @@ fn build(locals: Vec<Local>, count: usize, whole: bool) -> ScanOut {
     let mut w = Walker::new(count);
     for o in &owners {
         let ms = &members[o.first as usize..(o.first + o.count) as usize];
-        w.count(&raw, ms.iter().map(|m| m.dir));
+        let alloc = ms.iter().map(|m| m.alloc_blocks).max().unwrap_or(0) as u64 * BLOCK;
         // Bytes that only this owner has. With no extent data: all its allocated bytes.
-        let bytes = if o.has_ext { o.solo } else if o.kind == Kind::File { 0 } else { ms.iter().map(|m| m.alloc).max().unwrap_or(0) };
+        let bytes = if o.has_ext { o.solo } else if o.kind == Kind::File { 0 } else { alloc };
         // A file that can share blocks, in a scan of a part of a volume: a file outside the scan
         // can share the blocks. Then only the bytes that the kernel calls private are certain.
-        let certain = if o.kind == Kind::File && !whole { bytes.min(ms[0].private) } else { bytes };
+        let certain = if o.kind == Kind::File && !whole { bytes.min(ms[0].b as u64 * BLOCK) } else { bytes };
+        if o.kind == Kind::File && o.count == 1 {
+            // One file, one name: all directories above it hold the full owner.
+            let mut d = ms[0].dir;
+            while d != NONE { let r = &mut raw[d as usize]; r.reclaim += certain; r.uncertain += bytes - certain; d = r.parent; }
+            if ms[0].a != NONE {
+                let r = &mut raw[ms[0].a as usize];
+                r.reclaim += certain; r.uncertain += bytes - certain; r.shared_out = r.shared_out.saturating_sub(bytes);
+            }
+            continue;
+        }
+        w.count(&raw, ms.iter().map(|m| m.dir));
+        let logical = if o.kind == Kind::Hard { hard_logical.binary_search_by_key(&o.key, |h| h.0).map(|k| hard_logical[k].1).unwrap_or(0) } else { 0 };
         for &d in &w.visited {
             let r = &mut raw[d as usize];
-            if o.kind == Kind::Hard { r.alloc += ms[0].alloc; r.logical += ms[0].aux; }
+            if o.kind == Kind::Hard { r.alloc += alloc; r.logical += logical; }
             if w.cnt[d as usize] >= o.expected { r.reclaim += certain; r.uncertain += bytes - certain; } else { r.shared_out += bytes; }
-        }
-        if o.kind == Kind::File && ms[0].node != NONE {
-            let r = &mut raw[ms[0].node as usize];
-            r.reclaim += certain; r.uncertain += bytes - certain; r.shared_out = r.shared_out.saturating_sub(bytes);
         }
     }
     let mut keys: Vec<(&Vec<u32>, &u64)> = sets.iter().collect();
@@ -412,42 +496,54 @@ fn build(locals: Vec<Local>, count: usize, whole: bool) -> ScanOut {
         }
     }
     drop((sets, w, owners, members));
-    // 7. New order: breadth first, children together, largest reclaimable first.
+    // 7. Result order: breadth first, children together, largest reclaimable first.
+    //    Small directories with nothing special below them are folded into their parent
+    //    (their bytes stay in the totals of the parent).
+    let small = |r: &Raw| r.flags & F_DIR != 0 && r.flags & F_KEEP == 0 && r.alloc < opt.min_file && r.reclaim + r.uncertain < opt.min_file;
+    let used = |r: &Raw| r.flags != 0 && !small(r);
     let mut deg = vec![0u32; count + 1];
-    for r in raw.iter().skip(1) { if (r.parent as usize) < count { deg[r.parent as usize + 1] += 1; } }
+    for k in 1..count { let r = &raw[k]; if used(r) { deg[r.parent as usize + 1] += 1; } }
     for k in 0..count { deg[k + 1] += deg[k]; }
     let mut kids = vec![0u32; deg[count] as usize];
-    let mut fill = deg.clone();
-    for (k, r) in raw.iter().enumerate().skip(1) {
-        if (r.parent as usize) < count { kids[fill[r.parent as usize] as usize] = k as u32; fill[r.parent as usize] += 1; }
+    {
+        let mut fill = deg.clone();
+        for k in 1..count { let r = &raw[k]; if used(r) { let p = r.parent as usize; kids[fill[p] as usize] = k as u32; fill[p] += 1; } }
     }
-    drop(fill);
-    let mut order: Vec<u32> = Vec::with_capacity(count);
-    let mut newid = vec![0u32; count];
+    let name_of = |r: &Raw| -> &[u8] { let o = (r.name_off & (NAME_CHUNK as u32 - 1)) as usize; &names[(r.flags >> TID_SHIFT) as usize][(r.name_off >> NAME_BITS) as usize][o..o + r.name_len as usize] };
+    let mut order: Vec<u32> = Vec::with_capacity(kids.len() + 1);
+    let mut newid: HashMap<u32, u32> = HashMap::new(); // only for the nodes that were not read
+    let unread_ids: HashSet<u32> = unread.iter().map(|u| u.0).collect();
     order.push(0);
-    let mut out = ScanOut { nodes: Vec::with_capacity(count), names: Vec::with_capacity(names.len()), unscanned: Vec::new(), stats: st };
+    let mut out = ScanOut { nodes: Vec::with_capacity(kids.len() + 1), names: Vec::new(), unscanned: Vec::new(), stats: st };
+    let mut parent_new: Vec<u32> = Vec::with_capacity(kids.len() + 1);
+    parent_new.push(NONE);
     let mut head = 0;
     while head < order.len() {
         let o = order[head] as usize;
+        // A small directory is not in `kids` of its parent, so its own children are never reached.
         let ch = &mut kids[deg[o] as usize..deg[o + 1] as usize];
-        let nm = |k: u32| { let r = &raw[k as usize]; &names[r.name_off as usize..r.name_off as usize + r.name_len as usize] };
         ch.sort_unstable_by(|&a, &b| {
             let (x, y) = (&raw[a as usize], &raw[b as usize]);
-            y.reclaim.cmp(&x.reclaim).then(y.alloc.cmp(&x.alloc)).then_with(|| nm(a).cmp(nm(b)))
+            y.reclaim.cmp(&x.reclaim).then(y.alloc.cmp(&x.alloc)).then_with(|| name_of(x).cmp(name_of(y)))
         });
         let first = order.len() as u32;
-        for &c in ch.iter() { newid[c as usize] = order.len() as u32; order.push(c); }
+        for &c in ch.iter() {
+            if unread_ids.contains(&c) { newid.insert(c, order.len() as u32); }
+            order.push(c);
+            parent_new.push(head as u32);
+        }
         let r = &raw[o];
+        let name = name_of(r);
         let name_off = out.names.len() as u32;
-        out.names.extend_from_slice(&names[r.name_off as usize..r.name_off as usize + r.name_len as usize]);
+        out.names.extend_from_slice(name);
         out.nodes.push(Node {
             logical: r.logical, alloc: r.alloc, reclaim: r.reclaim, uncertain: r.uncertain, shared_out: r.shared_out,
-            parent: if head == 0 { NONE } else { newid[r.parent as usize] },
-            first_child: first, child_count: ch.len() as u32, name_off, files: r.files, name_len: r.name_len, flags: r.flags,
+            parent: parent_new[head], first_child: first, child_count: ch.len() as u32, name_off, files: r.files, name_len: r.name_len, flags: r.flags & FLAG_MASK,
         });
         head += 1;
     }
-    out.unscanned = unread.into_iter().map(|(id, e)| Unread { id: newid[id as usize], errno: e }).collect();
+    if unread_ids.contains(&0) { newid.insert(0, 0); }
+    out.unscanned = unread.into_iter().filter_map(|(id, e)| newid.get(&id).map(|&n| Unread { id: n, errno: e })).collect();
     out.unscanned.sort_unstable();
     out
 }

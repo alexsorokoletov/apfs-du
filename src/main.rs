@@ -180,20 +180,27 @@ fn open_for(a: &Args, path: Option<&[u8]>) -> Mapped {
     Mapped::open(&p).unwrap_or_else(|e| fail(&e))
 }
 
-fn cmd_scan(a: &Args) -> i32 {
-    let root = canon(a.pos.first().map(|s| s.as_str()).unwrap_or(DATA));
-    if !Path::new(std::ffi::OsStr::from_bytes(&root)).is_dir() { fail(&format!("{} is not a directory", String::from_utf8_lossy(&root))); }
+/// One finished scan with all the data for a `Tree` view.
+struct Scanned { out: scan::ScanOut, hdr: tree::Header, root: Vec<u8>, vol: sys::VolInfo, snapshots: Option<i32>, threads: usize, elapsed: std::time::Duration }
+
+impl Scanned {
+    fn tree(&self) -> Tree<'_> {
+        Tree { hdr: self.hdr, nodes: &self.out.nodes, unscanned: &self.out.unscanned, names: &self.out.names, root: &self.root, mount: self.vol.mount.as_bytes() }
+    }
+}
+
+fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>) -> Scanned {
     let vol = sys::volume_info(&root).unwrap_or_default();
     let mount = vol.mount.clone();
-    let snap = std::thread::spawn(move || sys::snapshot_count(&mount));
+    let snap = if snapshots_known.is_none() { Some(std::thread::spawn(move || sys::snapshot_count(&mount))) } else { None };
     // Measured: above 4 threads the kernel locks give no more speed and the CPU cost grows fast.
     let threads = a.threads.unwrap_or_else(|| sys::perf_cores().min(4)).clamp(1, 64);
-    let t0 = std::time::Instant::now();
     let whole_volume = root == vol.mount.as_bytes();
+    let t0 = std::time::Instant::now();
     let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume, map_min: if a.exact { 0 } else { a.map_min } });
-    let st = &out.stats;
     let elapsed = t0.elapsed();
-    let snapshots = snap.join().ok().flatten();
+    let snapshots = match snap { Some(h) => h.join().ok().flatten(), None => snapshots_known.filter(|&s| s >= 0) };
+    let st = &out.stats;
     let mut hdr = tree::new_header();
     hdr.node_count = out.nodes.len() as u32;
     hdr.names_len = out.names.len() as u64;
@@ -213,10 +220,17 @@ fn cmd_scan(a: &Args) -> i32 {
     hdr.min_file = a.min_file;
     hdr.skipped_other = st.skipped_other;
     hdr.skipped_dataless = st.skipped_dataless;
-    let t = Tree { hdr, nodes: &out.nodes, unscanned: &out.unscanned, names: &out.names, root: &root, mount: vol.mount.as_bytes() };
+    Scanned { out, hdr, root, vol, snapshots, threads, elapsed }
+}
+
+fn cmd_scan(a: &Args) -> i32 {
+    let root = canon(a.pos.first().map(|s| s.as_str()).unwrap_or(DATA));
+    if !Path::new(std::ffi::OsStr::from_bytes(&root)).is_dir() { fail(&format!("{} is not a directory", String::from_utf8_lossy(&root))); }
+    let s = run_scan(root, a, None);
+    let (t, st) = (s.tree(), &s.out.stats);
     let mut cache_json = "null".to_string();
     if !a.no_cache {
-        let path = a.cache.clone().unwrap_or_else(|| default_cache(&root));
+        let path = a.cache.clone().unwrap_or_else(|| default_cache(&s.root));
         if a.cache.is_none() { secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e)); }
         if path.exists() { let _ = std::fs::rename(&path, path.with_extension("prev")); }
         match t.write(&path) {
@@ -224,18 +238,30 @@ fn cmd_scan(a: &Args) -> i32 {
             Err(e) => fail(&format!("cannot write cache {}: {e}", path.display())),
         }
     }
-    let secs = elapsed.as_secs_f64().max(1e-9);
+    let secs = s.elapsed.as_secs_f64().max(1e-9);
     let top: Vec<String> = t.children(0).take(10).map(|c| {
         let n = &t.nodes[c as usize];
         format!("{{\"name\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
     }).collect();
-    let partial = !out.unscanned.is_empty();
-    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{whole_volume},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{threads},\"entries_per_sec\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
-        esc(&String::from_utf8_lossy(&root)), query::full_sizes(&t.nodes[0]), query::unscanned_json(&t, 10),
+    let partial = !s.out.unscanned.is_empty();
+    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{},\"entries_per_sec\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
+        esc(&String::from_utf8_lossy(&s.root)), query::full_sizes(&t.nodes[0]), s.hdr.flags & tree::HEADER_VOLUME_ROOT != 0, query::unscanned_json(&t, 10),
         st.skipped_other, st.skipped_dataless, st.clone_files, st.changed_clone_files, st.hard_link_names, st.extents, st.small_not_mapped, st.unmapped_files,
-        st.entries, st.dirs, elapsed.as_millis(), (st.entries as f64 / secs) as u64,
-        query::volume_json(Some(&t), &vol, snapshots), top.join(","));
+        st.entries, st.dirs, s.elapsed.as_millis(), s.threads, (st.entries as f64 / secs) as u64,
+        query::volume_json(Some(&t), &s.vol, s.snapshots), top.join(","));
     if partial { 3 } else { 0 }
+}
+
+fn run_query(a: &Args, t: &Tree, i: u32, path: Option<&[u8]>, source: &str) -> String {
+    match a.cmd.as_str() {
+        "top" => query::top(t, i, a.n.unwrap_or(10).max(1), a.by, a.files),
+        "tree" => query::tree(t, i, a.depth, a.n.unwrap_or(10), a.min, a.by),
+        _ => {
+            // For a file, add a live read: it tells how many bytes become free at once.
+            let live = match path { Some(p) if t.nodes[i as usize].flags & tree::F_FILE != 0 => query::live(p).ok(), _ => None };
+            query::explain_node(t, i, live.as_ref(), source)
+        }
+    }
 }
 
 fn cmd_query(a: &Args) -> i32 {
@@ -244,20 +270,22 @@ fn cmd_query(a: &Args) -> i32 {
     let m = open_for(a, path.as_deref());
     let t = m.tree().unwrap_or_else(|e| fail(&e));
     let node = match &path { None => Some(0), Some(p) => t.find(p) };
-    let out = match (a.cmd.as_str(), node) {
-        ("top", Some(i)) => query::top(&t, i, a.n.unwrap_or(10).max(1), a.by, a.files),
-        ("tree", Some(i)) => query::tree(&t, i, a.depth, a.n.unwrap_or(10), a.min, a.by),
-        ("explain", Some(i)) => {
-            // For a file, add a live read: it tells how many bytes become free at once.
-            let live = if t.nodes[i as usize].flags & tree::F_FILE != 0 { query::live(path.as_deref().unwrap()).ok() } else { None };
-            query::explain_node(&t, i, live.as_ref())
-        }
-        ("explain", None) => {
-            let p = path.as_deref().unwrap();
+    let out = match (node, path.as_deref()) {
+        (Some(i), p) => run_query(a, &t, i, p, "cache"),
+        // Not in the cache: a small directory (folded into its parent), a small file, or a new item.
+        (None, Some(p)) => {
             let l = query::live(p).unwrap_or_else(|e| fail(&e));
-            query::explain_live(p, &l, t.hdr.snapshots).unwrap_or_else(|e| fail(&e))
+            if l.is_dir {
+                // A directory this small is quick to read now. Sharing with files outside it is not known.
+                let s = run_scan(p.to_vec(), a, Some(t.hdr.snapshots));
+                run_query(a, &s.tree(), 0, None, "live")
+            } else if a.cmd == "explain" {
+                query::explain_live(p, &l, t.hdr.snapshots).unwrap_or_else(|e| fail(&e))
+            } else {
+                fail(&format!("{} is a file. Use explain for one file.", String::from_utf8_lossy(p)))
+            }
         }
-        _ => fail(&format!("{} is not in the scan (a file below the --min-file size, or new since the scan). Run scan again, or use explain for one file.", String::from_utf8_lossy(path.as_deref().unwrap_or(b"")))),
+        (None, None) => unreachable!(),
     };
     println!("{out}");
     0

@@ -214,10 +214,10 @@ fn notes(reclaim: u64, uncertain: u64, shared_out: u64, flags: u16, snapshots: i
     format!("[{}]", v.iter().map(|x| esc(x)).collect::<Vec<_>>().join(","))
 }
 
-pub fn explain_node(t: &Tree, i: u32, live: Option<&Live>) -> String {
+pub fn explain_node(t: &Tree, i: u32, live: Option<&Live>, source: &str) -> String {
     let n = &t.nodes[i as usize];
     let whole = t.hdr.flags & HEADER_VOLUME_ROOT != 0;
-    format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"{}\",\"source\":\"cache\",\"scan_age_s\":{},{}{}{},\"notes\":{}}}",
+    format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"{}\",\"source\":\"{source}\",\"scan_age_s\":{},{}{}{},\"notes\":{}}}",
         esc(&t.abs_path(i)), kind(n), age(t), full_sizes(n), flags_json(n.flags & !(F_DIR | F_FILE)), live.map(live_json).unwrap_or_default(),
         notes(n.reclaim, n.uncertain, n.shared_out, n.flags, t.hdr.snapshots, whole, live.map(|l| l.private)))
 }
