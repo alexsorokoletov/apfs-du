@@ -138,9 +138,21 @@ fn diff(v: &Value, out: &mut String) {
     }
 }
 
+/// A file name can hold control characters (escape sequences, line breaks). On a terminal they
+/// can change or hide the output. Each one becomes "?" in all strings of the result.
+fn clean(v: &mut Value) {
+    match v {
+        Value::String(t) => if t.chars().any(char::is_control) { *t = t.chars().map(|c| if c.is_control() { '?' } else { c }).collect(); },
+        Value::Array(a) => a.iter_mut().for_each(clean),
+        Value::Object(o) => o.values_mut().for_each(clean),
+        _ => {}
+    }
+}
+
 /// Text for one JSON result of this tool. Text that is not such a result comes back unchanged.
 pub fn render(json: &str) -> String {
-    let Ok(v) = serde_json::from_str::<Value>(json) else { return json.to_string() };
+    let Ok(mut v) = serde_json::from_str::<Value>(json) else { return json.to_string() };
+    clean(&mut v);
     let mut out = String::new();
     if let Some(e) = v["error"].as_str() {
         let _ = writeln!(out, "error: {e}");
@@ -157,4 +169,17 @@ pub fn render(json: &str) -> String {
         _ => return json.to_string(),
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn control_characters_in_names_do_not_reach_the_terminal() {
+        let json = r#"{"schema":1,"command":"top","base":"/x\u001b[2J","by":"reclaimable","scan_age_s":1,"total":5,"shown":5,"items":[
+            {"path":"a\u001b[31mred\u009b1mb\nfake line\r","kind":"file","reclaimable":5,"allocated":5,"logical":5,"flags":["cl\u0007one"]}]}"#;
+        let t = super::render(json);
+        assert!(t.contains("a?[31mred?1mb?fake line?"), "{t:?}");
+        assert!(!t.chars().any(|c| c.is_control() && c != '\n'), "{t:?}");
+        assert_eq!(t.lines().count(), 4, "{t:?}");
+    }
 }
