@@ -1,0 +1,233 @@
+//! Fixture tests. They run the binary against the APFS disk image that
+//! scripts/make-fixtures.sh builds. Expected numbers come from the fixture
+//! definition and from `du`, not from the tool.
+use serde_json::Value;
+use std::process::Command;
+use std::sync::OnceLock;
+
+const MB: u64 = 1024 * 1024;
+const BIN: &str = env!("CARGO_BIN_EXE_apfs-du");
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fx/root");
+const CACHE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fx-test.cache");
+
+fn run(args: &[&str]) -> (i32, Value) {
+    let out = Command::new(BIN).args(args).output().expect("run binary");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let v = serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text} / {}", String::from_utf8_lossy(&out.stderr)));
+    (out.status.code().unwrap_or(-1), v)
+}
+
+fn scan() -> &'static Value {
+    static S: OnceLock<Value> = OnceLock::new();
+    S.get_or_init(|| {
+        let st = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/make-fixtures.sh")).status().unwrap();
+        assert!(st.success(), "fixture build failed");
+        let (code, v) = run(&["scan", ROOT, "--cache", CACHE]);
+        assert_eq!(code, 0, "scan exit code");
+        v
+    })
+}
+
+fn explain(sub: &str) -> Value {
+    scan();
+    let p = if sub.is_empty() { ROOT.to_string() } else { format!("{ROOT}/{sub}") };
+    let (code, v) = run(&["explain", &p, "--cache", CACHE]);
+    assert_eq!(code, 0);
+    v
+}
+
+fn n(v: &Value, k: &str) -> u64 { v[k].as_u64().unwrap_or_else(|| panic!("no number '{k}' in {v}")) }
+
+fn du_bytes(sub: &str) -> u64 {
+    let out = Command::new("du").args(["-sk", &format!("{ROOT}/{sub}")]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap().parse::<u64>().unwrap() * 1024
+}
+
+#[test]
+fn v1_clone_set_is_counted_one_time() {
+    let v = explain("clones");
+    assert_eq!(n(&v, "logical"), 704 * MB);
+    assert_eq!(n(&v, "allocated"), 704 * MB);
+    assert_eq!(n(&v, "reclaimable"), 64 * MB);
+    assert_eq!(n(&v, "shared_outside"), 0);
+    assert_eq!(v["exact"], true);
+}
+
+#[test]
+fn v1_one_clone_frees_nothing() {
+    let v = explain("clones/clone1.bin");
+    assert_eq!(n(&v, "reclaimable"), 0);
+    assert_eq!(n(&v, "shared_outside"), 64 * MB);
+}
+
+#[test]
+fn clone_pair_in_two_directories() {
+    let a = explain("xclone/dirA");
+    assert_eq!(n(&a, "reclaimable"), 0);
+    assert_eq!(n(&a, "shared_outside"), 8 * MB);
+    let b = explain("xclone/dirB");
+    assert_eq!(n(&b, "reclaimable"), 2 * MB);
+    assert_eq!(n(&b, "shared_outside"), 8 * MB);
+    let both = explain("xclone");
+    assert_eq!(n(&both, "reclaimable"), 10 * MB);
+    assert_eq!(n(&both, "shared_outside"), 0);
+}
+
+#[test]
+fn changed_clone_gives_a_range() {
+    // True value when both are deleted: 20 MB (12 shared + 4 + 4).
+    let v = explain("clone-mod");
+    assert_eq!(n(&v, "reclaimable"), 8 * MB);
+    assert_eq!(v["exact"], false);
+    let max = n(&v, "reclaimable_max");
+    assert!(max >= 20 * MB && max <= 32 * MB, "max {max}");
+}
+
+#[test]
+fn v3_hard_links() {
+    let v = explain("hardlinks");
+    assert_eq!(n(&v, "logical"), 8 * MB);
+    assert_eq!(n(&v, "allocated"), 8 * MB);
+    assert_eq!(n(&v, "reclaimable"), 8 * MB);
+    let sub = explain("hardlinks/sub");
+    assert_eq!(n(&sub, "allocated"), 8 * MB);
+    assert_eq!(n(&sub, "reclaimable"), 0);
+    assert_eq!(n(&sub, "shared_outside"), 8 * MB);
+}
+
+#[test]
+fn v3_sparse() {
+    let v = explain("sparse");
+    assert_eq!(n(&v, "logical"), 1024 * MB);
+    assert_eq!(n(&v, "allocated"), du_bytes("sparse"));
+    assert_eq!(n(&v, "reclaimable"), du_bytes("sparse"));
+    assert!(n(&v, "allocated") < 2 * MB);
+}
+
+#[test]
+fn v3_compressed() {
+    let v = explain("compressed");
+    assert_eq!(n(&v, "logical"), 8388600);
+    assert_eq!(n(&v, "allocated"), du_bytes("compressed"));
+    assert_eq!(n(&v, "reclaimable"), du_bytes("compressed"));
+    assert!(n(&v, "allocated") < MB);
+}
+
+#[test]
+fn v4_allocated_agrees_with_du() {
+    for d in ["clones", "clone-mod", "xclone", "hardlinks", "hardlinks/sub", "sparse", "compressed", "plain", "plain/a", "plain/small", ""] {
+        assert_eq!(n(&explain(d), "allocated"), du_bytes(d), "dir '{d}'");
+    }
+}
+
+#[test]
+fn root_totals() {
+    let v = explain("");
+    let small = du_bytes("plain/small");
+    let expect = (64 + 8 + 10 + 8 + 12 + 3 + 1) * MB + small + du_bytes("sparse") + du_bytes("compressed");
+    assert_eq!(n(&v, "reclaimable"), expect);
+    assert_eq!(n(&v, "shared_outside"), 0);
+    assert_eq!(n(&v, "files"), 11 + 2 + 3 + 4 + 1 + 1 + 3 + 200 + 1);
+}
+
+#[test]
+fn scan_summary_shape() {
+    let v = scan();
+    assert_eq!(v["schema"], 1);
+    assert_eq!(v["partial"], false);
+    assert_eq!(n(&v["unscanned"], "count"), 0);
+    assert!(n(&v["root"], "reclaimable") > 100 * MB);
+    assert!(v["scan"]["entries"].as_u64().unwrap() >= 226);
+}
+
+#[test]
+fn top_is_sorted_and_does_not_overlap() {
+    scan();
+    let (code, v) = run(&["top", ROOT, "-n", "5", "--cache", CACHE]);
+    assert_eq!(code, 0);
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    let sizes: Vec<u64> = items.iter().map(|i| n(i, "reclaimable")).collect();
+    assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{sizes:?}");
+    let paths: Vec<&str> = items.iter().map(|i| i["path"].as_str().unwrap()).collect();
+    for a in &paths { for b in &paths { assert!(a == b || !b.starts_with(&format!("{a}/")), "{a} contains {b}"); } }
+    assert_eq!(paths[0], "clones");
+}
+
+#[test]
+fn top_files_finds_the_largest_files() {
+    scan();
+    let (_, v) = run(&["top", ROOT, "-n", "3", "--files", "--by", "allocated", "--cache", CACHE]);
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|i| n(i, "allocated") == 64 * MB && i["kind"] == "file"));
+}
+
+#[test]
+fn tree_obeys_depth_and_limits() {
+    scan();
+    let (_, v) = run(&["tree", ROOT, "--depth", "1", "-n", "3", "--cache", CACHE]);
+    let ch = v["children"].as_array().unwrap();
+    assert_eq!(ch.len(), 3);
+    assert!(ch.iter().all(|c| c.get("children").is_none()));
+    assert!(n(&v, "omitted") >= 4);
+    let (_, v2) = run(&["tree", ROOT, "--depth", "2", "--cache", CACHE]);
+    let plain = v2["children"].as_array().unwrap().iter().find(|c| c["name"] == "plain").unwrap();
+    assert!(plain["children"].as_array().unwrap().iter().any(|c| c["name"] == "big.bin"));
+}
+
+#[test]
+fn output_is_deterministic() {
+    scan();
+    let c2 = format!("{CACHE}.2");
+    let (_, _) = run(&["scan", ROOT, "--cache", &c2]);
+    let (_, a) = run(&["tree", ROOT, "--depth", "4", "--cache", CACHE]);
+    let (_, b) = run(&["tree", ROOT, "--depth", "4", "--cache", &c2]);
+    assert_eq!(a, b);
+}
+
+#[test]
+fn unreadable_directory_is_reported_not_hidden() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/unreadable-test");
+    let _ = Command::new("chmod").args(["-R", "700", dir]).status();
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(format!("{dir}/ok")).unwrap();
+    std::fs::create_dir_all(format!("{dir}/locked")).unwrap();
+    std::fs::write(format!("{dir}/ok/f"), b"x").unwrap();
+    Command::new("chmod").args(["000", &format!("{dir}/locked")]).status().unwrap();
+    let (code, v) = run(&["scan", dir, "--no-cache"]);
+    Command::new("chmod").args(["700", &format!("{dir}/locked")]).status().unwrap();
+    assert_eq!(code, 3, "exit code 3 = partial scan");
+    assert_eq!(v["partial"], true);
+    assert_eq!(n(&v["unscanned"], "count"), 1);
+    assert!(v["unscanned"]["paths"][0]["path"].as_str().unwrap().ends_with("locked"));
+}
+
+#[test]
+fn diff_shows_growth() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/diff-test");
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(format!("{dir}/grow")).unwrap();
+    std::fs::create_dir_all(format!("{dir}/same")).unwrap();
+    std::fs::write(format!("{dir}/same/f"), vec![1u8; 100_000]).unwrap();
+    let (c1, c2) = (format!("{dir}/../diff1.cache"), format!("{dir}/../diff2.cache"));
+    run(&["scan", dir, "--cache", &c1]);
+    std::fs::write(format!("{dir}/grow/new.bin"), vec![7u8; 3 * MB as usize]).unwrap();
+    run(&["scan", dir, "--cache", &c2]);
+    let (code, v) = run(&["diff", &c1, &c2, "-n", "5"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["delta"]["reclaimable"].as_i64().unwrap(), 3 * MB as i64);
+    let first = &v["items"][0];
+    assert!(first["path"].as_str().unwrap().starts_with("grow"));
+    assert_eq!(first["delta"].as_i64().unwrap(), 3 * MB as i64);
+}
+
+#[test]
+fn help_is_present_and_small() {
+    let out = Command::new(BIN).arg("--help").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for w in ["scan", "top", "tree", "explain", "diff", "volume", "reclaimable", "Exit codes"] {
+        assert!(text.contains(w), "help has no '{w}'");
+    }
+    assert!(text.len() < 6000, "help must stay small for agents: {}", text.len());
+}
