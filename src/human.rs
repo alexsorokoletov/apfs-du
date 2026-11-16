@@ -10,6 +10,16 @@ pub fn size(b: u64) -> String {
     if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
 }
 
+/// 1331054 -> "1,331,054".
+fn count(v: u64) -> String {
+    let d = v.to_string();
+    let mut t = String::new();
+    for (i, c) in d.chars().enumerate() { if i > 0 && (d.len() - i) % 3 == 0 { t.push(','); } t.push(c); }
+    t
+}
+
+fn plural(v: u64, word: &str) -> String { format!("{} {word}{}", count(v), if v == 1 { "" } else { "s" }) }
+
 fn signed(d: i64) -> String { format!("{}{}", if d < 0 { "-" } else { "+" }, size(d.unsigned_abs())) }
 
 fn age(s: u64) -> String {
@@ -88,15 +98,15 @@ fn volume_lines(v: &Value, out: &mut String) {
 
 fn scan(v: &Value, out: &mut String) {
     let (root, sc) = (&v["root"], &v["scan"]);
-    let _ = writeln!(out, "Scanned {}: {} entries, {} directories, {:.1} s, {} thread(s)",
-        s(root, "path"), n(sc, "entries"), n(sc, "dirs"), n(sc, "elapsed_ms") as f64 / 1000.0, n(sc, "threads"));
+    let _ = writeln!(out, "Scanned {}: {} entries, {} directories in {:.1} seconds ({})",
+        s(root, "path"), count(n(sc, "entries")), count(n(sc, "dirs")), n(sc, "elapsed_ms") as f64 / 1000.0, plural(n(sc, "threads"), "thread"));
     let _ = writeln!(out, "Reclaimable  {}{}", reclaim(root), if root["exact"] == true { "" } else { "  (a range: see --help, NOTES)" });
     let _ = writeln!(out, "Allocated    {}   (same as du)", size(n(root, "allocated")));
-    let _ = writeln!(out, "Logical      {}   in {} files", size(n(root, "logical")), n(root, "files"));
+    let _ = writeln!(out, "Logical      {}   in {}", size(n(root, "logical")), plural(n(root, "files"), "file"));
     volume_lines(&v["volume"], out);
     let un = &v["unscanned"];
     if n(un, "count") > 0 {
-        let _ = writeln!(out, "Not read: {} paths. Give the terminal Full Disk Access to read them. First ones:", n(un, "count"));
+        let _ = writeln!(out, "Not read: {}. Give the terminal Full Disk Access to read them. First ones:", plural(n(un, "count"), "path"));
         for p in un["paths"].as_array().into_iter().flatten().take(5) { let _ = writeln!(out, "  {}  ({})", s(p, "path"), s(p, "reason")); }
     }
     let top = v["top"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
