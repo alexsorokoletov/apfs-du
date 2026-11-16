@@ -1,0 +1,6 @@
+/target
+*.sparseimage
+*.dmg
+*.apfsdu-cache
+/bench-results/
+.DS_Store
