@@ -196,7 +196,7 @@ fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>) -> Scanned {
     // Measured on an M1 Max, 1.3M entries: 1 thread 9.4 s, 2 threads 5.2 s, 4 threads 3.5 s,
     // 8 threads 4.0 s. Above 2 threads the kernel file-system locks start to contend, and
     // that load is also on all other programs. The default stays at 2.
-    let threads = a.threads.unwrap_or_else(|| sys::perf_cores().min(2)).clamp(1, 64);
+    let threads = a.threads.unwrap_or_else(|| sys::perf_cores().min(2)).clamp(1, 32);
     let whole_volume = root == vol.mount.as_bytes();
     let t0 = std::time::Instant::now();
     let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume, map_min: if a.exact { 0 } else { a.map_min } });

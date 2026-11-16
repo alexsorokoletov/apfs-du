@@ -194,3 +194,5 @@ These points changed after the spike and the first real scans. REPORT.md gives t
 5. Default thread count is 2, with a governor and utility priority, after the incident in
    REPORT.md section 6.
 6. Added command: `volume`.
+7. A small directory gives its sums to the parent and releases its record when the walk
+   completes it, not at the end of the scan. The maximum thread count is 32.

@@ -15,3 +15,5 @@ jobs:
         run: cargo test --test fixtures
       - name: Delete test (predicted reclaim vs real free space)
         run: cargo test --test delete -- --nocapture
+      - name: Memory test (small directories hold no scan memory)
+        run: cargo test --release --test memory -- --nocapture

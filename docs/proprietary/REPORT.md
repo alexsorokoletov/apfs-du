@@ -16,7 +16,7 @@ Copyright © 2026 Alex Sorokoletov. All rights reserved.
 | V5 | Full disk explained | Fixture volume: gap 0.09%. Real volume: gap 4.28% (33.8 GB) | Pass on fixture, fail on real disk |
 | V6 | Faster than the best rival | 4 threads: 3.32 s; `dua`: 3.21 s. Default 2 threads: 5.2 s | Fail |
 | V7 | CPU cost not above the best rival | 12.8 CPU-s; `dua` 25.2 CPU-s | Pass for CPU, wall time is not equal |
-| V8 | Scan memory ≤ 150 MB (5.5M inodes) | 176 MB measured; the last layout is not measured | Not shown |
+| V8 | Scan memory ≤ 150 MB (5.5M inodes) | 176 MB measured with the second layout; estimate for the fourth layout is 25 to 45 MB (section 5) | Not measured on the full volume |
 | V9 | Query memory ≤ 20 MB | 1.8 MB | Pass |
 | V10 | No write other than the cache; cache ≤ 50 MB | Cache 11.5 MB. `fs_usage` check needs root | Cache pass; write trace not measured |
 | V11 | Agent use with `--help` only | Codex and opencode2: correct, 3 calls, about 1,300 output tokens | Pass |
@@ -106,8 +106,21 @@ Things that were measured and gave nothing: a larger read buffer, `openat` relat
   (56-byte record + name + 8 bytes of work arrays). A real folder with longer names uses 91 bytes.
   The full volume had 813,267 records, so the tree part is 60 to 75 MB. The records for clones
   and extents are not known for the full volume. Estimated peak: 85 to 110 MB.
-- The scan memory is not ideal. The cache keeps 133,497 of the 813,267 records. The other 84%
-  are small directories that the scan holds until the end and then folds into the parent.
+- That layout was not ideal. The cache keeps 133,497 of the 813,267 records. The other 84%
+  were small directories that the scan held until the end and then folded into the parent.
+- Fourth layout: when the walk completes a directory, its sums go to the parent. If the
+  directory is below the cutoff, and has no unreadable entry and no clone or hard-link record
+  below it, its record is released at once. The cache body is byte-identical to the third
+  layout on three system folders. Peak memory, 2 threads (fixed cost 4.5 MB):
+
+  | Folder | Entries | Third layout | Fourth layout |
+  |---|---|---|---|
+  | Real folder A | 658,934 | 9.6 MB | 4.7 MB |
+  | Real folder B | 316,308 | 11.4 MB | 6.9 MB |
+  | Synthetic, 70,100 small directories | 80,100 | 9.4 MB | 4.5 MB |
+
+  `tests/memory.rs` is the guard: at most 16 bytes for each small directory (measured 0 to 4).
+  Estimate for the full volume: 25 to 45 MB. It is not measured.
 - The scan reads metadata and block addresses only. It writes one cache file (owner-only, in
   `~/Library/Caches/apfs-du/`). `--no-cache` writes nothing.
 

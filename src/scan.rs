@@ -45,22 +45,24 @@ const BLOCK: u64 = 4096;
 /// Internal flag: this node, or a node below it, must stay in the result (not read, other volume, ...).
 const F_KEEP: u16 = 1 << 9;
 /// The bits above hold the index of the thread whose buffer has the name.
-const TID_SHIFT: u16 = 10;
+/// Internal: a clone or hard-link record refers to a directory at or below this one.
+const F_MEMBER: u16 = 1 << 10;
+const TID_SHIFT: u16 = 11;
 const FLAG_MASK: u16 = (1 << 9) - 1;
 const MAX_THREADS: usize = 1 << (16 - TID_SHIFT);
 const NAME_BITS: u32 = 20;
 const NAME_CHUNK: usize = 1 << NAME_BITS;
 
 #[derive(Clone, Copy)]
-struct Raw { parent: u32, name_off: u32, logical: u64, alloc: u64, reclaim: u64, uncertain: u64, shared_out: u64, files: u32, name_len: u16, flags: u16 }
+struct Raw { parent: u32, name_off: u32, logical: u64, alloc: u64, reclaim: u64, uncertain: u64, shared_out: u64, files: u32, name_len: u16, flags: u16, pending: u32 }
 
-fn raw(parent: u32, name: (u32, u16), flags: u16) -> Raw { Raw { parent, name_off: name.0, logical: 0, alloc: 0, reclaim: 0, uncertain: 0, shared_out: 0, files: 0, name_len: name.1, flags } }
+fn raw(parent: u32, name: (u32, u16), flags: u16) -> Raw { Raw { parent, name_off: name.0, logical: 0, alloc: 0, reclaim: 0, uncertain: 0, shared_out: 0, files: 0, name_len: name.1, flags, pending: 0 } }
 
 /// Node table that all threads write to. Each node ID is written one time, by one thread, so
 /// there is no per-thread copy to merge. Memory comes in chunks when IDs reach them.
 struct Table { chunks: Vec<AtomicPtr<Raw>> }
 
-const CH_BITS: usize = 14;
+const CH_BITS: usize = 16; // 4 MB of address space for each chunk; pages are used only when written
 const CH: usize = 1 << CH_BITS;
 
 impl Table {
@@ -112,11 +114,11 @@ struct Ext { key: u64, start: u64, blocks: u32 }
 struct Job { id: u32, parent: u32, path: Vec<u8>, name_len: usize, expect: u32 }
 
 #[derive(Default)]
-struct Local { tid: u16, names: Vec<Vec<u8>>, hard_logical: Vec<(u64, u64)>, members: Vec<Member>, exts: Vec<Ext>, mapped: HashSet<u64>, unread: Vec<(u32, i32)>, cname: Vec<u8>, st: Stats }
+struct Local { tid: u16, free: Vec<u32>, names: Vec<Vec<u8>>, hard_logical: Vec<(u64, u64)>, members: Vec<Member>, exts: Vec<Ext>, mapped: HashSet<u64>, unread: Vec<(u32, i32)>, cname: Vec<u8>, st: Stats }
 
 struct Queue { jobs: Vec<Job>, active: usize }
 
-struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, table: Table, min_file: u64, map_min: u64, gov: Governor }
+struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, table: Table, locks: Vec<Mutex<()>>, min_file: u64, map_min: u64, gov: Governor }
 
 /// Keeps the scan from loading the kernel when the kernel is slow.
 /// Each worker measures its wall time for each entry. When that time is much larger than the
@@ -154,6 +156,8 @@ impl Local {
         (off, n.len() as u16)
     }
     fn flags(&self, f: u16) -> u16 { f | (self.tid << TID_SHIFT) }
+    /// A record ID: one that a folded directory released, or a new one.
+    fn new_id(&mut self, ctx: &Ctx) -> u32 { self.free.pop().unwrap_or_else(|| ctx.next_id.fetch_add(1, Ordering::Relaxed)) }
     /// Reads the physical extents of one file. Returns (mapped bytes, private bytes now).
     fn map(&mut self, dirfd: i32, e: &Entry, key: u64, want_private: bool) -> Option<(u64, u64)> {
         self.cname.clear();
@@ -188,13 +192,63 @@ impl Local {
     }
 }
 
+const LOCKS: usize = 256;
+
+/// True when the directory will be folded into its parent in the result, whatever the rest of
+/// the scan finds: no entry that must stay visible, no clone or hard-link record below it
+/// (so `reclaim + uncertain == alloc`), and a size below the cutoff.
+fn foldable(r: &Raw, min_file: u64) -> bool { r.flags & (F_KEEP | F_MEMBER) == 0 && r.alloc < min_file }
+
+/// The directory `id` is complete: all entries below it are counted. Gives its sums to the
+/// parent, and releases its record if the result will not show it. Then the parent can be
+/// complete too. `written`: the record is in the table.
+fn done(ctx: &Ctx, l: &mut Local, mut id: u32, mut r: Raw, mut written: bool) {
+    loop {
+        let p = r.parent;
+        if p == NONE { return; }
+        if foldable(&r, ctx.min_file) {
+            // No record refers to this ID: no child stays, and no member or unread entry is below.
+            if written { unsafe { (*ctx.table.slot(id as usize)).flags = 0 } }
+            l.free.push(id);
+        }
+        let g = ctx.locks[p as usize % LOCKS].lock().unwrap();
+        // Safety: the parent record was written before its children started, and all changes
+        // to it after that are made with this lock held.
+        let pr = unsafe { &mut *ctx.table.slot(p as usize) };
+        pr.logical += r.logical; pr.alloc += r.alloc; pr.reclaim += r.reclaim; pr.uncertain += r.uncertain;
+        pr.files = pr.files.saturating_add(r.files);
+        pr.flags |= r.flags & (F_KEEP | F_MEMBER);
+        pr.pending -= 1;
+        if pr.pending != 0 { return; }
+        r = *pr;
+        drop(g);
+        id = p;
+        written = true;
+    }
+}
+
 fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [u8]) {
     let Job { id, parent, mut path, name_len, expect } = job;
-    let nm = { let s = path.len() - name_len; let n = path[s..].to_vec(); l.name(&n) };
-    let mut me = raw(parent, nm, l.flags(F_DIR));
+    let mut me = raw(parent, (0, 0), l.flags(F_DIR));
     l.st.dirs += 1;
     // An empty directory: no system call at all.
-    if expect == 0 { ctx.table.put(id, me); return; }
+    let kids = if expect == 0 { 0 } else { list(id, &mut path, expect, &mut me, ctx, l, stack, buf) };
+    me.pending = kids;
+    // Most directories are small and have no directory below them: no record, no name.
+    if kids == 0 && parent != NONE && foldable(&me, ctx.min_file) {
+        done(ctx, l, id, me, false); // releases the ID
+        return;
+    }
+    let nm = l.name(&path[path.len() - name_len..]);
+    (me.name_off, me.name_len) = nm;
+    ctx.table.put(id, me);
+    if kids == 0 { done(ctx, l, id, me, true); }
+}
+
+/// Reads one directory. Returns the number of directories below it that go to the work stack.
+#[allow(clippy::too_many_arguments)]
+fn list(id: u32, path: &mut Vec<u8>, expect: u32, me: &mut Raw, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [u8]) -> u32 {
+    let mut kids = 0u32;
     let mut seen = 0u32;
     path.push(0);
     let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -202,8 +256,7 @@ fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [
     if fd < 0 {
         me.flags |= F_UNREADABLE | F_KEEP;
         l.unread.push((id, sys::errno()));
-        ctx.table.put(id, me);
-        return;
+        return 0;
     }
     loop {
         let n = match sys::read_dir_bulk(fd, buf) {
@@ -218,38 +271,41 @@ fn process(job: Job, ctx: &Ctx, l: &mut Local, stack: &mut Vec<Job>, buf: &mut [
             p += len;
             l.st.entries += 1;
             if e.typ == sys::VDIR {
-                let cid = ctx.next_id.fetch_add(1, Ordering::Relaxed);
+                let cid = l.new_id(ctx);
                 let skip = if e.mount & 0x3 != 0 { l.st.skipped_other += 1; F_OTHER_VOLUME } else if e.flags & sys::SF_DATALESS != 0 { l.st.skipped_dataless += 1; F_DATALESS } else { 0 };
                 if skip != 0 || e.err != 0 {
                     let nm = l.name(e.name);
                     let mut flags = l.flags(F_DIR | F_KEEP | skip);
                     if e.err != 0 { flags |= F_UNREADABLE; l.unread.push((cid, e.err as i32)); }
                     ctx.table.put(cid, raw(id, nm, flags));
+                    me.flags |= F_KEEP;
                     continue;
                 }
                 let mut cp = Vec::with_capacity(path.len() + 1 + e.name.len() + 1);
-                cp.extend_from_slice(&path);
+                cp.extend_from_slice(path);
                 if cp.last() != Some(&b'/') { cp.push(b'/'); }
                 cp.extend_from_slice(e.name);
                 stack.push(Job { id: cid, parent: id, path: cp, name_len: e.name.len(), expect: e.entries });
+                kids += 1;
             } else {
-                file(&e, id, fd, ctx, l, &mut me);
+                file(&e, id, fd, ctx, l, me);
             }
         }
         // All entries are read: do not make one more call only to get "end of directory".
         if seen >= expect { break; }
     }
     unsafe { libc::close(fd) };
-    ctx.table.put(id, me);
+    kids
 }
 
 #[inline]
 fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw) {
     me.files += 1;
     if e.err != 0 {
-        let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = l.new_id(ctx);
         let nm = l.name(e.name);
         l.unread.push((id, e.err as i32));
+        me.flags |= F_KEEP;
         let mut r = raw(dir, nm, l.flags(F_FILE | F_UNREADABLE));
         r.files = 1;
         ctx.table.put(id, r);
@@ -263,7 +319,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
     // To open a file is expensive (the kernel makes a vnode). Small files are not mapped.
     let big = e.alloc >= ctx.map_min;
     let keep = e.alloc >= ctx.min_file;
-    let node = if keep { ctx.next_id.fetch_add(1, Ordering::Relaxed) } else { NONE };
+    let node = if keep { l.new_id(ctx) } else { NONE };
     let ab = e.alloc.div_ceil(BLOCK).min(u32::MAX as u64) as u32;
     let mut flags = F_FILE;
     // Values of the file node alone: (reclaim, uncertain, shared_out).
@@ -274,6 +330,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
         let key = e.fileid | HARD_KEY;
         if can_share && big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
         l.members.push(Member { key, dir, a: e.nlink, alloc_blocks: ab, b: 0 });
+        me.flags |= F_MEMBER;
         l.hard_logical.push((key, e.total));
         (n_reclaim, n_shared) = (0, e.alloc); // one name alone frees nothing
     } else {
@@ -285,6 +342,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
             let key = (e.cloneid & !(HARD_KEY | PURE_KEY)) | PURE_KEY;
             if big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
             l.members.push(Member { key, dir, a: e.refcnt, alloc_blocks: ab, b: 0 });
+            me.flags |= F_MEMBER;
             (n_reclaim, n_shared) = (0, e.alloc);
         } else if can_share {
             flags |= F_CLONE;
@@ -294,6 +352,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
                     // Bytes outside the data extents (extended attributes, resource fork) are private.
                     let rem = e.alloc.saturating_sub(mapped);
                     me.reclaim += rem;
+                    me.flags |= F_MEMBER;
                     l.members.push(Member { key: e.fileid & !(HARD_KEY | PURE_KEY), dir, a: node, alloc_blocks: ab, b: (private / BLOCK).min(u32::MAX as u64) as u32 });
                     (n_reclaim, n_shared) = (rem, e.alloc - rem); // the extent pass moves owned bytes to reclaim
                 }
@@ -378,6 +437,7 @@ pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
         waiting: AtomicUsize::new(0),
         next_id: AtomicU32::new(1),
         table: Table::new(),
+        locks: (0..LOCKS).map(|_| Mutex::new(())).collect(),
         min_file: opt.min_file,
         map_min: opt.map_min,
         gov: Governor { threads: opt.threads.clamp(1, MAX_THREADS), allowed: AtomicUsize::new(opt.threads.clamp(1, MAX_THREADS)), best_ns: std::sync::atomic::AtomicU64::new(u64::MAX), backoffs: std::sync::atomic::AtomicU64::new(0) },
@@ -437,15 +497,7 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
         st.unmapped_files += l.st.unmapped_files; st.small_not_mapped += l.st.small_not_mapped;
     }
     raw[0].parent = NONE;
-    // 2. Sum directories upward. A child ID is always larger than its parent ID.
-    for i in (1..count).rev() {
-        let r = raw[i];
-        if r.flags & F_UNREADABLE != 0 { raw[r.parent as usize].flags |= F_KEEP; }
-        if r.flags & F_DIR == 0 { continue; }
-        let pr = &mut raw[r.parent as usize];
-        pr.logical += r.logical; pr.alloc += r.alloc; pr.reclaim += r.reclaim; pr.uncertain += r.uncertain; pr.files = pr.files.saturating_add(r.files);
-        pr.flags |= r.flags & F_KEEP;
-    }
+    // 2. The directory sums are complete: each directory gave its sums to its parent in the walk.
     // 3. Owners of shared blocks.
     members.sort_unstable_by_key(|m| (m.key, m.dir, m.a));
     hard_logical.sort_unstable();
