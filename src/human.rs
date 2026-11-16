@@ -114,7 +114,13 @@ fn scan(v: &Value, out: &mut String) {
         out.push_str("Largest items:\n");
         for it in top { let _ = writeln!(out, "{:>11}  {}", size(n(it, "reclaimable")), label(it, s(it, "name"))); }
     }
-    if v["cache"].is_object() { out.push_str("Next: apfs-du top PATH, apfs-du tree PATH, apfs-du explain PATH\n"); }
+    if v["cache"].is_object() {
+        match v["cache"]["fresh_for_s"].as_u64() {
+            Some(f) => { let _ = writeln!(out, "Saved to the cache. top, tree and explain use it for {}, then they scan again.", age(f)); }
+            None => out.push_str("Saved to the cache. top, tree and explain use it until you run scan again.\n"),
+        }
+        out.push_str("Next: apfs-du top PATH, apfs-du tree PATH, apfs-du explain PATH\n");
+    }
 }
 
 fn explain(v: &Value, out: &mut String) {
@@ -169,6 +175,10 @@ pub fn render(json: &str) -> String {
         if let Some(h) = v["hint"].as_str() { let _ = writeln!(out, "hint: {h}"); }
         return out;
     }
+    let r = &v["rescanned"];
+    if r.is_object() { let _ = writeln!(out, "The cache was {} old (limit {}): scanned again in {:.1} seconds.", age(n(r, "old_age_s")), age(n(r, "max_age_s")), n(r, "scan_ms") as f64 / 1000.0); }
+    let st = &v["stale"];
+    if st.is_object() { let _ = writeln!(out, "Warning: this scan is {} old. Deleted or new files are not in it. {}", age(n(st, "age_s")), s(st, "hint")); }
     match s(&v, "command") {
         "scan" => scan(&v, &mut out),
         "top" => top(&v, &mut out),

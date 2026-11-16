@@ -14,6 +14,8 @@ use tree::{Mapped, Tree};
 const DATA: &str = "/System/Volumes/Data";
 /// Files that can share blocks are opened to read their extents only from this size.
 const MAP_MIN: u64 = 128 * 1024;
+/// A query scans again when the cache is older than this number of seconds.
+const MAX_AGE: u64 = 60;
 
 const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk. Read-only.
 
@@ -52,6 +54,7 @@ OPTIONS
   --min SIZE       tree: hide items smaller than SIZE (example: 100M).
   --cache FILE     Cache file to write or read. Default: ~/Library/Caches/apfs-du/.
   --no-cache       scan: write nothing to disk.
+  --max-age AGE    top, tree, explain: scan again if the cache is older (default 60s).
   --min-file SIZE  scan: files smaller than this are summed, not listed (default 1M).
   --threads N      scan: worker threads (default 2; 4 is faster but loads the kernel).
   --background     scan: low priority, on the efficiency cores.
@@ -59,8 +62,10 @@ OPTIONS
                    (default: only files of 128K and larger; smaller ones give a range).
 
 NOTES
-  top, tree, explain and diff read the cache. They do not scan again. Each result has
-  scan_age_s. Run scan again if the age is too large.
+  top, tree and explain read the cache of the last scan. Each result has scan_age_s.
+  If the cache is older than 60 seconds, they scan PATH again first ("rescanned" in
+  the result). Change the limit with --max-age (30s, 5m, 0 = always, never).
+  A scan of a full volume is not started again: the result has "stale" with the age.
   "partial": true means some paths were not read (see "unscanned"). Give the terminal
   Full Disk Access to read them.
   Exact values need a scan of the full volume (the default PATH). A scan of a
@@ -75,7 +80,8 @@ EXAMPLE
 Exit codes: 0 success, 1 error, 2 usage error, 3 partial scan (results are valid, not complete).
 "#;
 
-struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64 }
+#[derive(Clone)]
+struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64, max_age: Option<u64>, max_age_set: bool }
 
 /// True = text for a person. False = JSON.
 static TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -123,8 +129,15 @@ fn parse_size(s: &str) -> Option<u64> {
     num.parse::<f64>().ok().filter(|v| *v >= 0.0).map(|v| (v * mul as f64) as u64)
 }
 
+/// "never" = no limit. A number is seconds; s, m and h are units.
+fn parse_age(s: &str) -> Option<Option<u64>> {
+    if s == "never" { return Some(None); }
+    let (num, mul) = match s.chars().last()? { 's' => (&s[..s.len() - 1], 1), 'm' => (&s[..s.len() - 1], 60), 'h' => (&s[..s.len() - 1], 3600), _ => (s, 1) };
+    num.parse::<u64>().ok().map(|v| Some(v * mul))
+}
+
 fn parse_args() -> Args {
-    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN };
+    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN, max_age: Some(MAX_AGE), max_age_set: false };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
@@ -144,6 +157,7 @@ fn parse_args() -> Args {
             "--threads" => a.threads = Some(val("--threads").parse().unwrap_or_else(|_| usage("--threads needs a number"))),
             "--background" => a.background = true,
             "--exact" => a.exact = true,
+            "--max-age" => { a.max_age = parse_age(&val("--max-age")).unwrap_or_else(|| usage("--max-age needs seconds (60, 30s, 5m, 1h) or never")); a.max_age_set = true }
             "--map-min" => a.map_min = parse_size(&val("--map-min")).unwrap_or_else(|| usage("--map-min needs a size")), // for tests and tuning
             s if s.starts_with('-') && s.len() > 1 => usage(&format!("unknown option {s}")),
             _ if a.cmd.is_empty() => a.cmd = x,
@@ -214,11 +228,6 @@ fn find_cache(path: Option<&[u8]>) -> Result<PathBuf, String> {
     })
 }
 
-fn open_for(a: &Args, path: Option<&[u8]>) -> Mapped {
-    let p = match &a.cache { Some(c) => c.clone(), None => find_cache(path).unwrap_or_else(|e| fail(&e)) };
-    Mapped::open(&p).unwrap_or_else(|e| fail(&e))
-}
-
 /// One finished scan with all the data for a `Tree` view.
 struct Scanned { out: scan::ScanOut, hdr: tree::Header, root: Vec<u8>, vol: sys::VolInfo, snapshots: Option<i32>, threads: usize, elapsed: std::time::Duration }
 
@@ -257,11 +266,17 @@ fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>) -> Scanned {
     hdr.vol_free = vol.free;
     hdr.vol_used = vol.used;
     hdr.snapshots = snapshots.unwrap_or(-1);
-    hdr.flags = if whole_volume { tree::HEADER_VOLUME_ROOT } else { 0 };
+    hdr.flags = if whole_volume { tree::HEADER_VOLUME_ROOT } else { 0 } | if a.exact { tree::HEADER_EXACT } else { 0 };
     hdr.min_file = a.min_file;
     hdr.skipped_other = st.skipped_other;
     hdr.skipped_dataless = st.skipped_dataless;
     Scanned { out, hdr, root, vol, snapshots, threads, elapsed }
+}
+
+/// Writes the cache. The cache before it stays as ".prev", for `diff`.
+fn save(t: &Tree, path: &Path) -> u64 {
+    if path.exists() { let _ = std::fs::rename(path, path.with_extension("prev")); }
+    t.write(path).unwrap_or_else(|e| fail(&format!("cannot write cache {}: {e}", path.display())))
 }
 
 fn cmd_scan(a: &Args) -> i32 {
@@ -273,11 +288,10 @@ fn cmd_scan(a: &Args) -> i32 {
     if !a.no_cache {
         let path = a.cache.clone().unwrap_or_else(|| default_cache(&s.root));
         if a.cache.is_none() { secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e)); }
-        if path.exists() { let _ = std::fs::rename(&path, path.with_extension("prev")); }
-        match t.write(&path) {
-            Ok(len) => cache_json = format!("{{\"path\":{},\"bytes\":{len}}}", esc(&path.to_string_lossy())),
-            Err(e) => fail(&format!("cannot write cache {}: {e}", path.display())),
-        }
+        let len = save(&t, &path);
+        // A query does not scan a full volume again: that scan is long and loads the machine.
+        let fresh = match a.max_age { Some(max) if s.hdr.flags & tree::HEADER_VOLUME_ROOT == 0 => max.to_string(), _ => "null".into() };
+        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh}}}", esc(&path.to_string_lossy()));
     }
     let secs = s.elapsed.as_secs_f64().max(1e-9);
     let top: Vec<String> = t.children(0).take(10).map(|c| {
@@ -308,7 +322,24 @@ fn run_query(a: &Args, t: &Tree, i: u32, path: Option<&[u8]>, source: &str) -> S
 fn cmd_query(a: &Args) -> i32 {
     let path = a.pos.first().map(|s| canon(s));
     if a.cmd == "explain" && path.is_none() { usage("explain needs a PATH"); }
-    let m = open_for(a, path.as_deref());
+    let cpath = match &a.cache { Some(c) => c.clone(), None => find_cache(path.as_deref()).unwrap_or_else(|e| fail(&e)) };
+    let mut m = Mapped::open(&cpath).unwrap_or_else(|e| fail(&e));
+    // The cache is too old: scan again, or tell the reader. A cache file that the caller
+    // names is used as it is, unless the caller also gives --max-age.
+    let mut note = String::new();
+    let old = { let t = m.tree().unwrap_or_else(|e| fail(&e)); (query::age(&t), t.root.to_vec(), t.hdr) };
+    if let Some(max) = a.max_age.filter(|&max| old.0 > max && (a.cache.is_none() || a.max_age_set)) {
+        if old.2.flags & tree::HEADER_VOLUME_ROOT != 0 {
+            note = format!("\"stale\":{{\"age_s\":{},\"max_age_s\":{max},\"hint\":\"This is a scan of a full volume. It is not started again automatically. Run: apfs-du scan\"}},", old.0);
+        } else if Path::new(std::ffi::OsStr::from_bytes(&old.1)).is_dir() {
+            let again = Args { min_file: old.2.min_file, exact: old.2.flags & tree::HEADER_EXACT != 0, ..a.clone() };
+            let s = run_scan(old.1, &again, None);
+            drop(m);
+            save(&s.tree(), &cpath);
+            m = Mapped::open(&cpath).unwrap_or_else(|e| fail(&e));
+            note = format!("\"rescanned\":{{\"old_age_s\":{},\"max_age_s\":{max},\"scan_ms\":{}}},", old.0, s.elapsed.as_millis());
+        }
+    }
     let t = m.tree().unwrap_or_else(|e| fail(&e));
     let node = match &path { None => Some(0), Some(p) => t.find(p) };
     let out = match (node, path.as_deref()) {
@@ -328,7 +359,9 @@ fn cmd_query(a: &Args) -> i32 {
         }
         (None, None) => unreachable!(),
     };
-    emit(&out);
+    // The note goes after "schema", before the result.
+    const HEAD: &str = "{\"schema\":1,";
+    emit(&match out.strip_prefix(HEAD) { Some(rest) if !note.is_empty() => format!("{HEAD}{note}{rest}"), _ => out });
     0
 }
 

@@ -87,3 +87,10 @@ run also sets the git hooks path to `.githooks`. After that, each commit install
 
 JSON when an agent or a pipe reads the output; text when a person runs the tool in a terminal.
 Force one with `--json`, `--text`, `--format json|text` or `APFS_DU_FORMAT`.
+
+## Cache age
+
+`top`, `tree` and `explain` read the cache of the last scan. If it is older than 60 seconds they
+scan the path again first and say so. `--max-age 5m`, `--max-age 0` or `--max-age never` change
+the limit. A scan of a full volume is not started again automatically: you get a warning with
+the age.

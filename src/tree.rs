@@ -36,6 +36,8 @@ pub struct Node {
 
 const MAGIC: [u8; 8] = *b"APFSDU01";
 pub const HEADER_VOLUME_ROOT: u32 = 1;
+/// The scan read the block addresses of all files that can share blocks (`--exact`).
+pub const HEADER_EXACT: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

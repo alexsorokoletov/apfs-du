@@ -379,3 +379,43 @@ fn format_options_win_over_detection() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_apfs-du")).args(["top", ROOT, "--format", "xml"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn an_old_cache_is_scanned_again() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/agefx");
+    let cache = concat!(env!("CARGO_MANIFEST_DIR"), "/target/agefx.cache");
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(format!("{dir}/first.bin"), vec![7u8; 2 << 20]).unwrap();
+    let (_, v) = run(&["scan", dir, "--cache", cache]);
+    assert_eq!(v["cache"]["fresh_for_s"], 60);
+    std::fs::write(format!("{dir}/second.bin"), vec![7u8; 3 << 20]).unwrap();
+    std::fs::remove_file(format!("{dir}/first.bin")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let names = |v: &Value| v["items"].as_array().unwrap().iter().map(|i| i["path"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    // A cache file that the caller names, no limit given: used as it is.
+    let (_, v) = run(&["top", dir, "--cache", cache]);
+    assert!(v["rescanned"].is_null() && names(&v) == ["first.bin"], "{v}");
+    // The limit is not reached.
+    let (_, v) = run(&["top", dir, "--cache", cache, "--max-age", "5m"]);
+    assert!(v["rescanned"].is_null() && names(&v) == ["first.bin"], "{v}");
+    let (_, v) = run(&["top", dir, "--cache", cache, "--max-age", "never"]);
+    assert!(v["rescanned"].is_null(), "{v}");
+    // The cache is older than the limit: the deleted file is gone, the new file is there.
+    let (_, v) = run(&["top", dir, "--cache", cache, "--max-age", "0"]);
+    assert!(v["rescanned"]["old_age_s"].as_u64().unwrap() >= 1 && names(&v) == ["second.bin"], "{v}");
+    // The new scan is in the cache now.
+    let (_, v) = run(&["top", dir, "--cache", cache]);
+    assert_eq!(names(&v), ["second.bin"]);
+    let (code, _) = run(&["top", dir, "--cache", cache, "--max-age", "soon"]);
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn an_old_scan_of_a_full_volume_gives_a_warning_and_no_new_scan() {
+    vol_scan();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (_, v) = run(&["top", VOL, "--cache", VCACHE, "--max-age", "0"]);
+    assert!(v["rescanned"].is_null() && v["stale"]["age_s"].as_u64().unwrap() >= 1, "{v}");
+    assert_eq!(v["command"], "top");
+}

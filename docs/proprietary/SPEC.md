@@ -210,3 +210,11 @@ These points changed after the spike and the first real scans. REPORT.md gives t
 9. Version: `0.1.<commit count> (build <local build number>, <commit hash>)`. The script
    `scripts/install.sh` installs the binary in `~/.local/bin`, and a `post-commit` hook runs it.
 10. Scan memory on the full Data volume is measured: 101.6 MB (V8 pass). See REPORT.md section 5.
+11. Cache age. `top`, `tree` and `explain` scan the path again when the cache is older than
+    60 seconds, and the result says so (`rescanned`). `--max-age` changes the limit (`0` =
+    always, `never` = no limit). Two exceptions:
+    - A scan of a full volume is not started again, because it is long and loads the machine.
+      The result has `stale` with the age.
+    - A cache file that the caller names with `--cache` is used as it is, unless the caller
+      also gives `--max-age`.
+    `scan` tells the time for which queries use the cache (`cache.fresh_for_s`).
