@@ -1,1 +1,264 @@
-fn main() {}
+//! apfs-du: read-only APFS disk space analyzer for coding agents.
+//! Copyright © 2026 Alex Sorokoletov. All rights reserved.
+mod query;
+mod scan;
+mod sys;
+mod tree;
+
+use query::{esc, Metric};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use tree::{Mapped, Tree};
+
+const DATA: &str = "/System/Volumes/Data";
+
+const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk. Read-only. Output is JSON.
+
+SIZES (bytes), for each file or directory:
+  reclaimable      Bytes that become free if you delete the item. Use this number.
+  reclaimable_max  Upper limit. Shown when changed clones make the value a range.
+  allocated        Blocks the item refers to. Same as `du`. Clones are counted each time.
+  logical          Apparent size (what `ls -l` shows).
+  shared_outside   Bytes also used by clones or hard links outside the item.
+                   They stay in use after a delete.
+  APFS rules applied: clones, hard links, sparse, compressed and dataless (cloud) files.
+
+COMMANDS
+  scan [PATH]      Walk PATH and save a cache. Do this first. Default PATH is the whole
+                   disk (/System/Volumes/Data; "/" means the same). Prints a summary.
+  top [PATH]       The N largest items below PATH that do not overlap. Large directories
+                   are split until no directory is larger than total/N.
+                   kind "rest" (path "dir/*") = small files and shared blocks of dir.
+  tree [PATH]      Nested view of PATH, largest first.
+  explain PATH     All sizes for one path, with notes that tell why.
+  diff [OLD NEW]   What changed between two cache files. With no arguments: the last
+                   two scans of the same PATH.
+  volume [PATH]    Container size, free space, snapshots, and the gap between the scan
+                   and the bytes the volume uses (gap = snapshots, purgeable, metadata).
+
+OPTIONS
+  -n N             Item limit (top: 10, tree: 10 for each directory, diff: 10).
+  --by M           Sort by reclaimable (default), allocated, or logical.
+  --files          top: list files only.
+  --depth D        tree: levels below PATH (default 2).
+  --min SIZE       tree: hide items smaller than SIZE (example: 100M).
+  --cache FILE     Cache file to write or read. Default: ~/Library/Caches/apfs-du/.
+  --no-cache       scan: write nothing to disk.
+  --min-file SIZE  scan: files smaller than this are summed, not listed (default 1M).
+  --threads N      scan: worker threads (default: number of performance cores).
+  --background     scan: low priority, on the efficiency cores.
+
+NOTES
+  top, tree, explain and diff read the cache. They do not scan again. Each result has
+  scan_age_s. Run scan again if the age is too large.
+  "partial": true means some paths were not read (see "unscanned"). Give the terminal
+  Full Disk Access to read them.
+  Snapshots hold blocks of deleted files until the snapshot is deleted.
+  This tool never deletes or changes files.
+
+EXAMPLE
+  apfs-du scan ~ && apfs-du top ~ -n 15 && apfs-du explain ~/Library/Caches
+
+Exit codes: 0 success, 1 error, 2 usage error, 3 partial scan (results are valid, not complete).
+"#;
+
+struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool }
+
+fn usage(msg: &str) -> ! { println!("{{\"schema\":1,\"error\":{},\"hint\":\"run apfs-du --help\"}}", esc(msg)); std::process::exit(2) }
+fn fail(msg: &str) -> ! { println!("{{\"schema\":1,\"error\":{}}}", esc(msg)); std::process::exit(1) }
+
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mul) = match s.chars().last()?.to_ascii_uppercase() {
+        'K' => (&s[..s.len() - 1], 1u64 << 10),
+        'M' => (&s[..s.len() - 1], 1 << 20),
+        'G' => (&s[..s.len() - 1], 1 << 30),
+        'T' => (&s[..s.len() - 1], 1 << 40),
+        _ => (s, 1),
+    };
+    num.parse::<f64>().ok().filter(|v| *v >= 0.0).map(|v| (v * mul as f64) as u64)
+}
+
+fn parse_args() -> Args {
+    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, min_file: 1 << 20, threads: None, background: false };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        let mut val = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
+        match x.as_str() {
+            "-h" | "--help" | "help" => { print!("{HELP}"); std::process::exit(0) }
+            "-V" | "--version" => { println!("apfs-du {}", env!("CARGO_PKG_VERSION")); std::process::exit(0) }
+            "-n" => a.n = Some(val("-n").parse().unwrap_or_else(|_| usage("-n needs a number"))),
+            "--by" => a.by = Metric::parse(&val("--by")).unwrap_or_else(|| usage("--by needs reclaimable, allocated or logical")),
+            "--files" => a.files = true,
+            "--depth" => a.depth = val("--depth").parse().unwrap_or_else(|_| usage("--depth needs a number")),
+            "--min" => a.min = parse_size(&val("--min")).unwrap_or_else(|| usage("--min needs a size, for example 100M")),
+            "--cache" => a.cache = Some(PathBuf::from(val("--cache"))),
+            "--no-cache" => a.no_cache = true,
+            "--min-file" => a.min_file = parse_size(&val("--min-file")).unwrap_or_else(|| usage("--min-file needs a size, for example 1M")),
+            "--threads" => a.threads = Some(val("--threads").parse().unwrap_or_else(|_| usage("--threads needs a number"))),
+            "--background" => a.background = true,
+            s if s.starts_with('-') && s.len() > 1 => usage(&format!("unknown option {s}")),
+            _ if a.cmd.is_empty() => a.cmd = x,
+            _ => a.pos.push(x),
+        }
+    }
+    a
+}
+
+/// Absolute path with symlinks resolved. "/" becomes the Data volume.
+fn canon(p: &str) -> Vec<u8> {
+    let pb = std::fs::canonicalize(p).unwrap_or_else(|_| std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p)));
+    let b = pb.as_os_str().as_bytes();
+    if b == b"/" { DATA.as_bytes().to_vec() } else { b.to_vec() }
+}
+
+fn cache_dir() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join("Library/Caches/apfs-du") }
+
+fn default_cache(root: &[u8]) -> PathBuf {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in root { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    cache_dir().join(format!("{h:016x}.cache"))
+}
+
+/// Finds the cache that covers `path` (the most specific root; then the newest).
+fn find_cache(path: Option<&[u8]>) -> Result<PathBuf, String> {
+    let mut best: Option<((usize, u64), PathBuf)> = None;
+    if let Ok(rd) = std::fs::read_dir(cache_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("cache") { continue; }
+            let Ok(m) = Mapped::open(&p) else { continue };
+            let Ok(t) = m.tree() else { continue };
+            let rank = match path {
+                Some(q) if !t.covers(q) => continue,
+                Some(_) => (if t.root == DATA.as_bytes() { 0 } else { t.root.len() }, t.hdr.scanned_at),
+                None => (0, t.hdr.scanned_at),
+            };
+            if best.as_ref().map_or(true, |b| rank > b.0) { best = Some((rank, p)); }
+        }
+    }
+    best.map(|b| b.1).ok_or_else(|| match path {
+        Some(q) => format!("no scan covers {}. Run: apfs-du scan {}", String::from_utf8_lossy(q), String::from_utf8_lossy(q)),
+        None => "no scan found. Run: apfs-du scan PATH".to_string(),
+    })
+}
+
+fn open_for(a: &Args, path: Option<&[u8]>) -> Mapped {
+    let p = match &a.cache { Some(c) => c.clone(), None => find_cache(path).unwrap_or_else(|e| fail(&e)) };
+    Mapped::open(&p).unwrap_or_else(|e| fail(&e))
+}
+
+fn cmd_scan(a: &Args) -> i32 {
+    let root = canon(a.pos.first().map(|s| s.as_str()).unwrap_or(DATA));
+    if !Path::new(std::ffi::OsStr::from_bytes(&root)).is_dir() { fail(&format!("{} is not a directory", String::from_utf8_lossy(&root))); }
+    let vol = sys::volume_info(&root).unwrap_or_default();
+    let mount = vol.mount.clone();
+    let snap = std::thread::spawn(move || sys::snapshot_count(&mount));
+    let threads = a.threads.unwrap_or_else(sys::perf_cores).clamp(1, 64);
+    let t0 = std::time::Instant::now();
+    let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file });
+    let elapsed = t0.elapsed();
+    let snapshots = snap.join().ok().flatten();
+    let mut hdr = tree::new_header();
+    hdr.node_count = out.nodes.len() as u32;
+    hdr.names_len = out.names.len() as u64;
+    hdr.unscanned_count = out.unscanned.len() as u32;
+    hdr.root_len = root.len() as u32;
+    hdr.mount_len = vol.mount.len() as u32;
+    hdr.threads = threads as u32;
+    hdr.scanned_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    hdr.elapsed_us = elapsed.as_micros() as u64;
+    hdr.entries = out.entries;
+    hdr.dirs = out.dirs;
+    hdr.vol_size = vol.size;
+    hdr.vol_free = vol.free;
+    hdr.vol_used = vol.used;
+    hdr.snapshots = snapshots.unwrap_or(-1);
+    hdr.flags = if root == vol.mount.as_bytes() { tree::HEADER_VOLUME_ROOT } else { 0 };
+    hdr.min_file = a.min_file;
+    hdr.skipped_other = out.skipped_other;
+    hdr.skipped_dataless = out.skipped_dataless;
+    let t = Tree { hdr, nodes: &out.nodes, unscanned: &out.unscanned, names: &out.names, root: &root, mount: vol.mount.as_bytes() };
+    let mut cache_json = "null".to_string();
+    if !a.no_cache {
+        let path = a.cache.clone().unwrap_or_else(|| default_cache(&root));
+        if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+        if path.exists() { let _ = std::fs::rename(&path, path.with_extension("prev")); }
+        match t.write(&path) {
+            Ok(len) => cache_json = format!("{{\"path\":{},\"bytes\":{len}}}", esc(&path.to_string_lossy())),
+            Err(e) => fail(&format!("cannot write cache {}: {e}", path.display())),
+        }
+    }
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    let top: Vec<String> = t.children(0).take(10).map(|c| {
+        let n = &t.nodes[c as usize];
+        format!("{{\"name\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
+    }).collect();
+    let partial = !out.unscanned.is_empty();
+    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{threads},\"entries_per_sec\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
+        esc(&String::from_utf8_lossy(&root)), query::full_sizes(&t.nodes[0]), query::unscanned_json(&t, 10),
+        out.skipped_other, out.skipped_dataless, out.entries, out.dirs, elapsed.as_millis(), (out.entries as f64 / secs) as u64,
+        query::volume_json(Some(&t), &vol, snapshots), top.join(","));
+    if partial { 3 } else { 0 }
+}
+
+fn cmd_query(a: &Args) -> i32 {
+    let path = a.pos.first().map(|s| canon(s));
+    if a.cmd == "explain" && path.is_none() { usage("explain needs a PATH"); }
+    let m = open_for(a, path.as_deref());
+    let t = m.tree().unwrap_or_else(|e| fail(&e));
+    let node = match &path { None => Some(0), Some(p) => t.find(p) };
+    let out = match (a.cmd.as_str(), node) {
+        ("top", Some(i)) => query::top(&t, i, a.n.unwrap_or(10).max(1), a.by, a.files),
+        ("tree", Some(i)) => query::tree(&t, i, a.depth, a.n.unwrap_or(10), a.min, a.by),
+        ("explain", Some(i)) => query::explain_node(&t, i),
+        ("explain", None) => query::explain_live(path.as_deref().unwrap(), t.hdr.snapshots).unwrap_or_else(|e| fail(&e)),
+        _ => fail(&format!("{} is not in the scan (a file below the --min-file size, or new since the scan). Run scan again, or use explain for one file.", String::from_utf8_lossy(path.as_deref().unwrap_or(b"")))),
+    };
+    println!("{out}");
+    0
+}
+
+fn cmd_diff(a: &Args) -> i32 {
+    let (old, new) = match a.pos.len() {
+        2 => (PathBuf::from(&a.pos[0]), PathBuf::from(&a.pos[1])),
+        0 | 1 => {
+            let p = a.pos.first().map(|s| canon(s));
+            let cur = match &a.cache { Some(c) => c.clone(), None => find_cache(p.as_deref()).unwrap_or_else(|e| fail(&e)) };
+            let prev = cur.with_extension("prev");
+            if !prev.exists() { fail("there is only one scan of this path. Run scan again later, then diff."); }
+            (prev, cur)
+        }
+        _ => usage("diff takes two cache files, or one PATH, or nothing"),
+    };
+    let (ma, mb) = (Mapped::open(&old).unwrap_or_else(|e| fail(&e)), Mapped::open(&new).unwrap_or_else(|e| fail(&e)));
+    let (ta, tb) = (ma.tree().unwrap_or_else(|e| fail(&e)), mb.tree().unwrap_or_else(|e| fail(&e)));
+    println!("{}", query::diff(&ta, &tb, 0, 0, a.n.unwrap_or(10).max(1), a.by));
+    0
+}
+
+fn cmd_volume(a: &Args) -> i32 {
+    let path = a.pos.first().map(|s| canon(s));
+    let cache = match &a.cache { Some(c) => Some(c.clone()), None => find_cache(path.as_deref()).ok() };
+    let m = cache.and_then(|c| Mapped::open(&c).ok());
+    let t = m.as_ref().and_then(|m| m.tree().ok());
+    let target = path.unwrap_or_else(|| t.as_ref().map(|t| t.root.to_vec()).unwrap_or_else(|| DATA.as_bytes().to_vec()));
+    let vol = sys::volume_info(&target).unwrap_or_else(|| fail("cannot read volume data"));
+    let snaps = sys::snapshot_count(&vol.mount);
+    let body = query::volume_json(t.as_ref(), &vol, snaps);
+    println!("{{\"schema\":1,\"command\":\"volume\",{}", &body[1..]);
+    0
+}
+
+fn main() {
+    let a = parse_args();
+    let code = match a.cmd.as_str() {
+        "scan" => cmd_scan(&a),
+        "top" | "tree" | "explain" => cmd_query(&a),
+        "diff" => cmd_diff(&a),
+        "volume" => cmd_volume(&a),
+        "" => { print!("{HELP}"); 2 }
+        c => usage(&format!("unknown command {c}")),
+    };
+    std::process::exit(code);
+}

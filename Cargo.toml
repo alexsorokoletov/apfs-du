@@ -6,6 +6,7 @@ license-file = "LICENSE"
 publish = false
 
 [dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

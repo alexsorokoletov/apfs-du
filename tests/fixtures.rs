@@ -181,8 +181,10 @@ fn output_is_deterministic() {
     scan();
     let c2 = format!("{CACHE}.2");
     let (_, _) = run(&["scan", ROOT, "--cache", &c2]);
-    let (_, a) = run(&["tree", ROOT, "--depth", "4", "--cache", CACHE]);
-    let (_, b) = run(&["tree", ROOT, "--depth", "4", "--cache", &c2]);
+    let (_, mut a) = run(&["tree", ROOT, "--depth", "4", "--cache", CACHE]);
+    let (_, mut b) = run(&["tree", ROOT, "--depth", "4", "--cache", &c2]);
+    a.as_object_mut().unwrap().remove("scan_age_s"); // the age is the only field that can differ
+    b.as_object_mut().unwrap().remove("scan_age_s");
     assert_eq!(a, b);
 }
 

@@ -1,0 +1,177 @@
+//! The scan result (tree) and its cache file.
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unread { pub id: u32, pub errno: i32 }
+
+pub const F_DIR: u16 = 1;
+pub const F_FILE: u16 = 2;
+pub const F_UNREADABLE: u16 = 4;
+pub const F_OTHER_VOLUME: u16 = 8;
+pub const F_DATALESS: u16 = 16;
+pub const F_COMPRESSED: u16 = 32;
+pub const F_CLONE: u16 = 64;
+pub const F_HARDLINK: u16 = 128;
+pub const F_SPARSE: u16 = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub logical: u64,
+    pub alloc: u64,
+    pub reclaim: u64,
+    pub uncertain: u64,
+    pub shared_out: u64,
+    pub parent: u32,
+    pub first_child: u32,
+    pub child_count: u32,
+    pub name_off: u32,
+    pub files: u32,
+    pub name_len: u16,
+    pub flags: u16,
+}
+
+const MAGIC: [u8; 8] = *b"APFSDU01";
+pub const HEADER_VOLUME_ROOT: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub node_count: u32,
+    pub names_len: u64,
+    pub unscanned_count: u32,
+    pub root_len: u32,
+    pub mount_len: u32,
+    pub threads: u32,
+    pub scanned_at: u64,
+    pub elapsed_us: u64,
+    pub entries: u64,
+    pub dirs: u64,
+    pub vol_size: u64,
+    pub vol_free: u64,
+    pub vol_used: u64,
+    pub snapshots: i32,
+    pub flags: u32,
+    pub min_file: u64,
+    pub skipped_other: u32,
+    pub skipped_dataless: u32,
+    pub pad: [u8; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<Header>() == 128 && std::mem::size_of::<Node>() == 64);
+
+/// Read-only view of a scan. The data is in memory or in a mapped cache file.
+pub struct Tree<'a> {
+    pub hdr: Header,
+    pub nodes: &'a [Node],
+    pub unscanned: &'a [Unread],
+    pub names: &'a [u8],
+    pub root: &'a [u8],
+    pub mount: &'a [u8],
+}
+
+fn bytes_of<T>(s: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) } }
+
+impl<'a> Tree<'a> {
+    pub fn name(&self, i: u32) -> &'a [u8] {
+        let n = &self.nodes[i as usize];
+        &self.names[n.name_off as usize..n.name_off as usize + n.name_len as usize]
+    }
+    pub fn children(&self, i: u32) -> std::ops::Range<u32> {
+        let n = &self.nodes[i as usize];
+        n.first_child..n.first_child + n.child_count
+    }
+    /// Path of node `i` relative to node `base` (empty for `base`).
+    pub fn rel_path(&self, i: u32, base: u32) -> String {
+        let mut parts: Vec<&[u8]> = Vec::new();
+        let mut c = i;
+        while c != base && c != u32::MAX { parts.push(self.name(c)); c = self.nodes[c as usize].parent; }
+        let mut s = Vec::new();
+        for p in parts.iter().rev() { if !s.is_empty() { s.push(b'/'); } s.extend_from_slice(p); }
+        String::from_utf8_lossy(&s).into_owned()
+    }
+    pub fn abs_path(&self, i: u32) -> String {
+        let rel = self.rel_path(i, 0);
+        let root = String::from_utf8_lossy(self.root);
+        if rel.is_empty() { root.into_owned() } else if root.ends_with('/') { format!("{root}{rel}") } else { format!("{root}/{rel}") }
+    }
+    /// Finds the node for an absolute path. None if the path is not in the tree.
+    pub fn find(&self, path: &[u8]) -> Option<u32> {
+        let root = self.root;
+        let rest: &[u8] = if path == root { b"" }
+            else if path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/')) { &path[root.len()..] }
+            else if root == b"/System/Volumes/Data" && path.starts_with(b"/") { path }
+            else { return None };
+        let mut cur = 0u32;
+        for comp in rest.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            cur = self.children(cur).find(|&c| self.name(c) == comp)?;
+        }
+        Some(cur)
+    }
+    pub fn covers(&self, path: &[u8]) -> bool {
+        let root = self.root;
+        path == root || (path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/'))) || root == b"/System/Volumes/Data"
+    }
+    pub fn write(&self, path: &std::path::Path) -> std::io::Result<u64> {
+        let tmp = path.with_extension("tmp");
+        let mut f = std::io::BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        f.write_all(bytes_of(std::slice::from_ref(&self.hdr)))?;
+        f.write_all(bytes_of(self.nodes))?;
+        f.write_all(bytes_of(self.unscanned))?;
+        f.write_all(self.names)?;
+        f.write_all(self.root)?;
+        f.write_all(self.mount)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(std::fs::metadata(path)?.len())
+    }
+}
+
+pub fn new_header() -> Header { let mut h: Header = unsafe { std::mem::zeroed() }; h.magic = MAGIC; h.version = 1; h }
+
+/// A cache file mapped into memory. Pages load only when a query reads them.
+pub struct Mapped { ptr: *mut libc::c_void, len: usize }
+
+impl Mapped {
+    pub fn open(path: &std::path::Path) -> Result<Mapped, String> {
+        let f = File::open(path).map_err(|e| format!("cannot open cache {}: {e}", path.display()))?;
+        let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+        if len < 128 { return Err(format!("{} is not an apfs-du cache", path.display())); }
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
+        if ptr == libc::MAP_FAILED { return Err("mmap failed".into()); }
+        let m = Mapped { ptr, len };
+        m.tree()?;
+        Ok(m)
+    }
+    pub fn tree(&self) -> Result<Tree<'_>, String> {
+        let b = unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) };
+        let hdr: Header = unsafe { std::ptr::read(b.as_ptr() as *const Header) };
+        if hdr.magic != MAGIC || hdr.version != 1 { return Err("not an apfs-du cache, or a different version; run scan again".into()); }
+        let n = hdr.node_count as usize;
+        let u = hdr.unscanned_count as usize;
+        let o_nodes = 128;
+        let o_un = o_nodes + n * 64;
+        let o_names = o_un + u * 8;
+        let o_root = o_names + hdr.names_len as usize;
+        let o_mount = o_root + hdr.root_len as usize;
+        if o_mount + hdr.mount_len as usize != self.len || n == 0 { return Err("cache file is damaged; run scan again".into()); }
+        unsafe {
+            Ok(Tree {
+                hdr,
+                nodes: std::slice::from_raw_parts(b.as_ptr().add(o_nodes) as *const Node, n),
+                unscanned: std::slice::from_raw_parts(b.as_ptr().add(o_un) as *const Unread, u),
+                names: &b[o_names..o_root],
+                root: &b[o_root..o_mount],
+                mount: &b[o_mount..],
+            })
+        }
+    }
+}
+
+impl Drop for Mapped { fn drop(&mut self) { unsafe { libc::munmap(self.ptr, self.len); } } }
