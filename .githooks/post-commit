@@ -1,5 +1,7 @@
 #!/bin/bash
-# Installs the binary of the new commit. Runs in the background: the commit does not wait.
+# Installs the binary of the new commit. The commit does not wait for the build.
+# The build runs in its own session, so it continues when the terminal or tool that made
+# the commit ends.
 root="$(git rev-parse --show-toplevel)"
 mkdir -p "$root/target"
-nohup "$root/scripts/install.sh" > "$root/target/install.log" 2>&1 &
+perl -MPOSIX -e 'exit if fork; setsid(); exec @ARGV' "$root/scripts/install.sh" > "$root/target/install.log" 2>&1 < /dev/null
