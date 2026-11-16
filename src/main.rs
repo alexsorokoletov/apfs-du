@@ -179,7 +179,9 @@ fn cmd_scan(a: &Args) -> i32 {
     let snap = std::thread::spawn(move || sys::snapshot_count(&mount));
     let threads = a.threads.unwrap_or_else(sys::perf_cores).clamp(1, 64);
     let t0 = std::time::Instant::now();
-    let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file });
+    let whole_volume = root == vol.mount.as_bytes();
+    let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume });
+    let st = &out.stats;
     let elapsed = t0.elapsed();
     let snapshots = snap.join().ok().flatten();
     let mut hdr = tree::new_header();
@@ -191,16 +193,16 @@ fn cmd_scan(a: &Args) -> i32 {
     hdr.threads = threads as u32;
     hdr.scanned_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     hdr.elapsed_us = elapsed.as_micros() as u64;
-    hdr.entries = out.entries;
-    hdr.dirs = out.dirs;
+    hdr.entries = st.entries;
+    hdr.dirs = st.dirs;
     hdr.vol_size = vol.size;
     hdr.vol_free = vol.free;
     hdr.vol_used = vol.used;
     hdr.snapshots = snapshots.unwrap_or(-1);
-    hdr.flags = if root == vol.mount.as_bytes() { tree::HEADER_VOLUME_ROOT } else { 0 };
+    hdr.flags = if whole_volume { tree::HEADER_VOLUME_ROOT } else { 0 };
     hdr.min_file = a.min_file;
-    hdr.skipped_other = out.skipped_other;
-    hdr.skipped_dataless = out.skipped_dataless;
+    hdr.skipped_other = st.skipped_other;
+    hdr.skipped_dataless = st.skipped_dataless;
     let t = Tree { hdr, nodes: &out.nodes, unscanned: &out.unscanned, names: &out.names, root: &root, mount: vol.mount.as_bytes() };
     let mut cache_json = "null".to_string();
     if !a.no_cache {
@@ -218,9 +220,10 @@ fn cmd_scan(a: &Args) -> i32 {
         format!("{{\"name\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
     }).collect();
     let partial = !out.unscanned.is_empty();
-    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{threads},\"entries_per_sec\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
+    println!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{whole_volume},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"files_not_mapped\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{threads},\"entries_per_sec\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
         esc(&String::from_utf8_lossy(&root)), query::full_sizes(&t.nodes[0]), query::unscanned_json(&t, 10),
-        out.skipped_other, out.skipped_dataless, out.entries, out.dirs, elapsed.as_millis(), (out.entries as f64 / secs) as u64,
+        st.skipped_other, st.skipped_dataless, st.clone_files, st.changed_clone_files, st.hard_link_names, st.extents, st.unmapped_files,
+        st.entries, st.dirs, elapsed.as_millis(), (st.entries as f64 / secs) as u64,
         query::volume_json(Some(&t), &vol, snapshots), top.join(","));
     if partial { 3 } else { 0 }
 }
@@ -234,8 +237,16 @@ fn cmd_query(a: &Args) -> i32 {
     let out = match (a.cmd.as_str(), node) {
         ("top", Some(i)) => query::top(&t, i, a.n.unwrap_or(10).max(1), a.by, a.files),
         ("tree", Some(i)) => query::tree(&t, i, a.depth, a.n.unwrap_or(10), a.min, a.by),
-        ("explain", Some(i)) => query::explain_node(&t, i),
-        ("explain", None) => query::explain_live(path.as_deref().unwrap(), t.hdr.snapshots).unwrap_or_else(|e| fail(&e)),
+        ("explain", Some(i)) => {
+            // For a file, add a live read: it tells how many bytes become free at once.
+            let live = if t.nodes[i as usize].flags & tree::F_FILE != 0 { query::live(path.as_deref().unwrap()).ok() } else { None };
+            query::explain_node(&t, i, live.as_ref())
+        }
+        ("explain", None) => {
+            let p = path.as_deref().unwrap();
+            let l = query::live(p).unwrap_or_else(|e| fail(&e));
+            query::explain_live(p, &l, t.hdr.snapshots).unwrap_or_else(|e| fail(&e))
+        }
         _ => fail(&format!("{} is not in the scan (a file below the --min-file size, or new since the scan). Run scan again, or use explain for one file.", String::from_utf8_lossy(path.as_deref().unwrap_or(b"")))),
     };
     println!("{out}");

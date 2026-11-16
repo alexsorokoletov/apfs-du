@@ -176,41 +176,64 @@ pub fn tree(t: &Tree, base: u32, depth: u32, n: usize, min: u64, m: Metric) -> S
 
 // ---------- explain ----------
 
-fn notes(reclaim: u64, uncertain: u64, shared_out: u64, flags: u16, snapshots: i32) -> String {
-    let mut v: Vec<String> = Vec::new();
-    if shared_out > 0 { v.push(format!("{shared_out} bytes are also used by clones or hard links outside this path. They stay in use after a delete.")); }
-    if uncertain > 0 { v.push(format!("Some files are changed clones with unknown partners. The delete frees between {reclaim} and {} bytes.", reclaim + uncertain)); }
-    if flags & F_UNREADABLE != 0 { v.push("This path was not read. Its sizes are not complete.".into()); }
-    if flags & F_OTHER_VOLUME != 0 { v.push("This is a mount point of a different volume. It was not scanned.".into()); }
-    if flags & F_DATALESS != 0 { v.push("Dataless (cloud) item. The data is not on this disk.".into()); }
-    if snapshots > 0 { v.push(format!("The volume has {snapshots} snapshot(s). Blocks that a snapshot holds become free only when the snapshot is deleted.")); }
-    format!("[{}]", v.iter().map(|x| esc(x)).collect::<Vec<_>>().join(","))
-}
+/// Data of one file from a live read.
+pub struct Live { pub alloc: u64, pub total: u64, pub private: u64, pub nlink: u32, pub refcnt: u32, pub ext: u64, pub flags: u16, pub is_dir: bool }
 
-pub fn explain_node(t: &Tree, i: u32) -> String {
-    let n = &t.nodes[i as usize];
-    format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"{}\",\"source\":\"cache\",\"scan_age_s\":{},{}{},\"notes\":{}}}",
-        esc(&t.abs_path(i)), kind(n), age(t), full_sizes(n), flags_json(n.flags & !(F_DIR | F_FILE)), notes(n.reclaim, n.uncertain, n.shared_out, n.flags, t.hdr.snapshots))
-}
-
-/// Explains one file from a live read (for files that are too small to be in the cache).
-pub fn explain_live(path: &[u8], snapshots: i32) -> Result<String, String> {
+pub fn live(path: &[u8]) -> Result<Live, String> {
     let mut buf = vec![0u8; 4096];
     sys::stat_one(path, &mut buf).map_err(|e| format!("cannot read {}: {}", String::from_utf8_lossy(path), sys::errno_text(e)))?;
     let (e, _) = sys::parse_entry(&buf, 0);
-    if e.typ == sys::VDIR { return Err("directory is not in the scan; run scan again".into()); }
-    let may_share = e.ext & sys::EF_MAY_SHARE_BLOCKS != 0 || e.refcnt > 1;
-    let private = if may_share { e.private.min(e.alloc) } else { e.alloc };
-    let hard = e.typ == sys::VREG && e.nlink > 1;
-    let (reclaim, shared) = if hard { (0, e.alloc) } else { (private, e.alloc - private) };
     let mut f = 0u16;
-    if hard { f |= F_HARDLINK; }
-    if e.alloc > private { f |= F_CLONE; }
+    if e.typ == sys::VREG && e.nlink > 1 { f |= F_HARDLINK; }
+    if e.ext & sys::EF_MAY_SHARE_BLOCKS != 0 || e.refcnt > 1 { f |= F_CLONE; }
     if e.flags & sys::UF_COMPRESSED != 0 { f |= F_COMPRESSED; }
     if e.flags & sys::SF_DATALESS != 0 { f |= F_DATALESS; }
     if e.ext & sys::EF_IS_SPARSE != 0 { f |= F_SPARSE; }
-    Ok(format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"file\",\"source\":\"live\",\"reclaimable\":{reclaim},\"reclaimable_max\":{reclaim},\"allocated\":{},\"logical\":{},\"shared_outside\":{shared},\"files\":1,\"exact\":true,\"links\":{},\"clones\":{}{},\"notes\":{}}}",
-        esc(&String::from_utf8_lossy(path)), e.alloc, e.total, e.nlink, e.refcnt.max(1), flags_json(f), notes(reclaim, 0, shared, f, snapshots)))
+    Ok(Live { alloc: e.alloc, total: e.total, private: e.private.min(e.alloc), nlink: e.nlink, refcnt: e.refcnt.max(1), ext: e.ext, flags: f, is_dir: e.typ == sys::VDIR })
+}
+
+fn live_json(l: &Live) -> String {
+    format!(",\"live\":{{\"frees_now\":{},\"links\":{},\"clones\":{},\"ext_flags\":{}}}", l.private, l.nlink, l.refcnt, l.ext)
+}
+
+fn notes(reclaim: u64, uncertain: u64, shared_out: u64, flags: u16, snapshots: i32, whole: bool, frees_now: Option<u64>) -> String {
+    let mut v: Vec<String> = Vec::new();
+    if shared_out > 0 { v.push(format!("{shared_out} bytes are also used by clones or hard links outside this path. They stay in use after a delete.")); }
+    if uncertain > 0 {
+        let why = if whole { "Some files could not be opened to read their block addresses." } else { "Some files can share blocks with files outside the scanned directory. Scan the full volume for an exact value." };
+        v.push(format!("The delete frees between {reclaim} and {} bytes. {why}", reclaim + uncertain));
+    }
+    if flags & F_UNREADABLE != 0 { v.push("This path was not read. Its sizes are not complete.".into()); }
+    if flags & F_OTHER_VOLUME != 0 { v.push("This is a mount point of a different volume. It was not scanned.".into()); }
+    if flags & F_DATALESS != 0 { v.push("Dataless (cloud) item. The data is not on this disk.".into()); }
+    match frees_now {
+        Some(now) if snapshots > 0 && now < reclaim => v.push(format!("Only {now} bytes become free at once. Snapshots hold the other blocks until the snapshots are deleted.")),
+        None if snapshots > 0 => v.push(format!("The volume has {snapshots} snapshot(s). Blocks that a snapshot holds become free only when the snapshot is deleted.")),
+        _ => {}
+    }
+    format!("[{}]", v.iter().map(|x| esc(x)).collect::<Vec<_>>().join(","))
+}
+
+pub fn explain_node(t: &Tree, i: u32, live: Option<&Live>) -> String {
+    let n = &t.nodes[i as usize];
+    let whole = t.hdr.flags & HEADER_VOLUME_ROOT != 0;
+    format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"{}\",\"source\":\"cache\",\"scan_age_s\":{},{}{}{},\"notes\":{}}}",
+        esc(&t.abs_path(i)), kind(n), age(t), full_sizes(n), flags_json(n.flags & !(F_DIR | F_FILE)), live.map(live_json).unwrap_or_default(),
+        notes(n.reclaim, n.uncertain, n.shared_out, n.flags, t.hdr.snapshots, whole, live.map(|l| l.private)))
+}
+
+/// Explains one file that is not in the cache (smaller than the --min-file size, or new).
+/// One file alone cannot show which other files share its blocks, so a file that can share
+/// blocks gets a range.
+pub fn explain_live(path: &[u8], l: &Live, snapshots: i32) -> Result<String, String> {
+    if l.is_dir { return Err("this directory is not in the scan; run scan again".into()); }
+    let hard = l.flags & F_HARDLINK != 0;
+    let share = l.flags & F_CLONE != 0;
+    let (reclaim, max, shared) = if hard { (0, 0, l.alloc) } else if share { (l.private, l.alloc, 0) } else { (l.alloc, l.alloc, 0) };
+    let mut notes_v = notes(reclaim, 0, shared, l.flags, snapshots, true, if share || hard { None } else { Some(l.private) });
+    if share && !hard { notes_v = format!("[{}{}", esc("This file can share blocks with other files. The file is not in the scan cache, so its partners are not known."), if notes_v.len() > 2 { format!(",{}", &notes_v[1..]) } else { "]".into() }); }
+    Ok(format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"file\",\"source\":\"live\",\"reclaimable\":{reclaim},\"reclaimable_max\":{max},\"allocated\":{},\"logical\":{},\"shared_outside\":{shared},\"files\":1,\"exact\":{}{}{},\"notes\":{notes_v}}}",
+        esc(&String::from_utf8_lossy(path)), l.alloc, l.total, reclaim == max, flags_json(l.flags), live_json(l)))
 }
 
 // ---------- diff ----------

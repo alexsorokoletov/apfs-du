@@ -7,6 +7,7 @@ pub struct AttrList { pub bitmapcount: u16, pub reserved: u16, pub commonattr: u
 extern "C" {
     fn getattrlistbulk(dirfd: i32, al: *const AttrList, buf: *mut c_void, size: usize, options: u64) -> i32;
     fn getattrlist(path: *const libc::c_char, al: *const AttrList, buf: *mut c_void, size: usize, options: u32) -> i32;
+    fn fgetattrlist(fd: i32, al: *const AttrList, buf: *mut c_void, size: usize, options: u32) -> i32;
     fn pthread_set_qos_class_self_np(qos: u32, relpri: i32) -> i32;
 }
 
@@ -35,6 +36,7 @@ pub const SF_DATALESS: u32 = 0x4000_0000;
 pub const UF_COMPRESSED: u32 = 0x20;
 pub const EF_MAY_SHARE_BLOCKS: u64 = 0x1;
 pub const EF_IS_SPARSE: u64 = 0x10;
+pub const EF_SHARES_ALL_BLOCKS: u64 = 0x40;
 
 pub const ENTRY_ATTRS: AttrList = AttrList {
     bitmapcount: 5,
@@ -43,8 +45,13 @@ pub const ENTRY_ATTRS: AttrList = AttrList {
     volattr: 0,
     dirattr: ATTR_DIR_MOUNTSTATUS,
     fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE,
-    forkattr: ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT,
+    // No PRIVATESIZE here: it is slow (the kernel reads the extent tree) and it subtracts
+    // blocks that snapshots hold. Sharing is found from physical extents (see `map_extents`).
+    forkattr: ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT,
 };
+
+/// The same set with PRIVATESIZE, for a live read of one file.
+pub const ONE_ATTRS: AttrList = AttrList { forkattr: ENTRY_ATTRS.forkattr | ATTR_CMNEXT_PRIVATESIZE, ..ENTRY_ATTRS };
 
 #[derive(Default)]
 pub struct Entry<'a> {
@@ -108,7 +115,7 @@ pub fn read_dir_bulk(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
 /// Reads the attributes of one path (no symlink follow) into `buf`.
 pub fn stat_one(path: &[u8], buf: &mut [u8]) -> Result<(), i32> {
     let c = CString::new(path).map_err(|_| libc::EINVAL)?;
-    let r = unsafe { getattrlist(c.as_ptr(), &ENTRY_ATTRS, buf.as_mut_ptr() as *mut c_void, buf.len(), FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED) };
+    let r = unsafe { getattrlist(c.as_ptr(), &ONE_ATTRS, buf.as_mut_ptr() as *mut c_void, buf.len(), FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED) };
     if r < 0 { Err(errno()) } else { Ok(()) }
 }
 
@@ -160,3 +167,45 @@ pub fn perf_cores() -> usize {
 
 /// Puts the calling thread at background QoS (efficiency cores).
 pub fn set_background() { unsafe { pthread_set_qos_class_self_np(0x09, 0); } }
+
+#[repr(C, packed(4))]
+struct Log2Phys { flags: u32, contigbytes: i64, devoffset: i64 }
+const F_LOG2PHYS_EXT: i32 = 65;
+
+/// One open file whose physical extents can be read. No file content is read.
+pub struct ExtentReader { fd: i32 }
+
+impl ExtentReader {
+    /// Opens `name` (NUL-terminated) in the directory `dirfd`. Does not follow a symlink.
+    pub fn open(dirfd: i32, name: &[u8]) -> Result<ExtentReader, i32> {
+        let fd = unsafe { libc::openat(dirfd, name.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if fd < 0 { Err(errno()) } else { Ok(ExtentReader { fd }) }
+    }
+    /// Calls `f(physical_offset, length)` for each allocated run of the data fork below `size`.
+    /// Returns false if the file system cannot give the addresses (for example a compressed file).
+    pub fn extents(&self, size: u64, mut f: impl FnMut(u64, u64)) -> bool {
+        let mut off = 0u64;
+        let mut ok = false;
+        let mut guard = 0u32;
+        while off < size && guard < 8_000_000 {
+            let mut l = Log2Phys { flags: 0, contigbytes: (size - off) as i64, devoffset: off as i64 };
+            if unsafe { libc::fcntl(self.fd, F_LOG2PHYS_EXT, &mut l as *mut Log2Phys) } < 0 { break; }
+            let (len, phys) = (l.contigbytes, l.devoffset);
+            if len <= 0 { break; }
+            ok = true;
+            if phys >= 0 { f(phys as u64, len as u64); } // phys < 0: a hole of a sparse file
+            off += len as u64;
+            guard += 1;
+        }
+        ok
+    }
+    /// Bytes that become free at once if the file is deleted (blocks that snapshots hold are not included).
+    pub fn private_size(&self) -> u64 {
+        let al = AttrList { bitmapcount: 5, reserved: 0, commonattr: 0, volattr: 0, dirattr: 0, fileattr: 0, forkattr: ATTR_CMNEXT_PRIVATESIZE };
+        let mut buf = [0u8; 16];
+        let r = unsafe { fgetattrlist(self.fd, &al, buf.as_mut_ptr() as *mut c_void, buf.len(), FSOPT_ATTR_CMN_EXTENDED) };
+        if r == 0 { rd64(&buf, 4) } else { 0 }
+    }
+}
+
+impl Drop for ExtentReader { fn drop(&mut self) { unsafe { libc::close(self.fd); } } }

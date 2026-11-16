@@ -254,3 +254,51 @@ fn cache_is_private_and_never_in_a_shared_directory() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("not a directory of this user"));
 }
+
+// ---- Scan of a full volume: all owners of each block are known, so all values are exact. ----
+
+const VOL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fx");
+const VCACHE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fx-vol.cache");
+
+fn vol_scan() -> &'static Value {
+    static S: OnceLock<Value> = OnceLock::new();
+    S.get_or_init(|| { scan(); let (code, v) = run(&["scan", VOL, "--cache", VCACHE]); assert_eq!(code, 0); v })
+}
+
+fn vexplain(sub: &str) -> Value {
+    vol_scan();
+    run(&["explain", &format!("{VOL}/root/{sub}"), "--cache", VCACHE]).1
+}
+
+#[test]
+fn full_volume_changed_clone_is_exact() {
+    // a.bin and b.bin share 12 MB; each has 4 MB of its own. Both deleted: 20 MB.
+    let v = vexplain("clone-mod");
+    assert_eq!(n(&v, "reclaimable"), 20 * MB);
+    assert_eq!(v["exact"], true);
+    let a = vexplain("clone-mod/a.bin");
+    assert_eq!(n(&a, "reclaimable"), 4 * MB);
+    assert_eq!(n(&a, "shared_outside"), 12 * MB);
+}
+
+#[test]
+fn full_volume_other_cases_do_not_change() {
+    assert_eq!(n(&vexplain("clones"), "reclaimable"), 64 * MB);
+    assert_eq!(n(&vexplain("clones/clone3.bin"), "reclaimable"), 0);
+    assert_eq!(n(&vexplain("xclone/dirA"), "reclaimable"), 0);
+    assert_eq!(n(&vexplain("xclone"), "reclaimable"), 10 * MB);
+    assert_eq!(n(&vexplain("hardlinks"), "reclaimable"), 8 * MB);
+    assert_eq!(n(&vexplain("hardlinks/sub"), "reclaimable"), 0);
+    assert_eq!(n(&vexplain("sparse"), "reclaimable"), du_bytes("sparse"));
+}
+
+#[test]
+fn v5_scan_explains_the_bytes_the_volume_uses() {
+    let v = vol_scan();
+    assert_eq!(v["full_volume"], true);
+    assert_eq!(v["root"]["exact"], true);
+    let rec = &v["volume"]["reconcile"];
+    let pct = rec["gap_pct"].as_f64().unwrap();
+    assert!(pct.abs() < 2.0, "gap {pct}% : {rec}");
+    assert_eq!(n(rec, "scanned_min"), n(rec, "scanned_max"));
+}
