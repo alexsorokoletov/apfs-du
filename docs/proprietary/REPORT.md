@@ -101,6 +101,13 @@ Things that were measured and gave nothing: a larger read buffer, `openat` relat
   parent; a question about one of them gets a live answer.
 - Scan: 293 MB with the first layout, 176 MB with the second. The third layout (smaller records,
   no large name buffers) is not measured on the full volume, because of the incident in section 6.
+- Estimate for the third layout (not a full-volume measurement): the fixed cost is 4.5 MB. A
+  synthetic tree of 220,201 directories uses 20.0 MB, which is 71 bytes for each directory
+  (56-byte record + name + 8 bytes of work arrays). A real folder with longer names uses 91 bytes.
+  The full volume had 813,267 records, so the tree part is 60 to 75 MB. The records for clones
+  and extents are not known for the full volume. Estimated peak: 85 to 110 MB.
+- The scan memory is not ideal. The cache keeps 133,497 of the 813,267 records. The other 84%
+  are small directories that the scan holds until the end and then folds into the parent.
 - The scan reads metadata and block addresses only. It writes one cache file (owner-only, in
   `~/Library/Caches/apfs-du/`). `--no-cache` writes nothing.
 
