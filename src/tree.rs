@@ -162,7 +162,10 @@ impl<'a> Tree<'a> {
     }
 }
 
-pub fn new_header() -> Header { let mut h: Header = unsafe { std::mem::zeroed() }; h.magic = MAGIC; h.version = 1; h }
+/// Version 2 added the share groups. A version 1 cache has none, so a set query on it gave 0.
+const VERSION: u32 = 2;
+
+pub fn new_header() -> Header { let mut h: Header = unsafe { std::mem::zeroed() }; h.magic = MAGIC; h.version = VERSION; h }
 
 /// A cache file mapped into memory. Pages load only when a query reads them.
 pub struct Mapped { ptr: *mut libc::c_void, len: usize }
@@ -181,7 +184,7 @@ impl Mapped {
     pub fn tree(&self) -> Result<Tree<'_>, String> {
         let b = unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) };
         let hdr: Header = unsafe { std::ptr::read(b.as_ptr() as *const Header) };
-        if hdr.magic != MAGIC || hdr.version != 1 { return Err("not an apfs-du cache, or a different version; run scan again".into()); }
+        if hdr.magic != MAGIC || hdr.version != VERSION { return Err("not an apfs-du cache, or a different version; run scan again".into()); }
         let n = hdr.node_count as usize;
         let u = hdr.unscanned_count as usize;
         let o_nodes = 128;

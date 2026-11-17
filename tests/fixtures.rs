@@ -612,3 +612,15 @@ fn no_cache_on_a_query_scans_now_and_writes_nothing() {
     assert_eq!(code, 1);
     assert!(!std::path::Path::new(caches).exists(), "a cache directory was made");
 }
+
+#[test]
+fn a_cache_of_an_older_version_is_not_used() {
+    // A version 1 cache has no share groups: a set query on it gave 0 and called it exact.
+    scan();
+    let old = concat!(env!("CARGO_MANIFEST_DIR"), "/target/old-version.cache");
+    let mut b = std::fs::read(CACHE).unwrap();
+    b[8] = 1; // the version field follows the 8 bytes of the magic
+    std::fs::write(old, b).unwrap();
+    let (code, v) = run(&["explain", &format!("{ROOT}/xclone/dirA"), &format!("{ROOT}/xclone/dirB"), "--cache", old]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("run scan again"), "{v}");
+}
