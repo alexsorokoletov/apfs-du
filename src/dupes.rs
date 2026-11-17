@@ -62,14 +62,25 @@ impl Reader {
     fn key(&mut self, path: &[u8], size: u64, stage: Stage, holes: bool, seen: &mut HashSet<(u64, u64)>) -> Read {
         let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(std::ffi::OsStr::from_bytes(path)) else { return Read::Failed };
         let Ok(md) = f.metadata() else { return Read::Failed };
-        if !md.file_type().is_file() || md.len() != size { return Read::Failed; }
+        // The size of the scan is the data and the resource fork together.
+        let Some(fork) = size.checked_sub(md.len()) else { return Read::Failed };
+        if !md.file_type().is_file() { return Read::Failed; }
         if stage == Stage::Edges && !seen.insert((md.dev(), md.ino())) { return Read::SameFile; }
-        let need = match stage { Stage::Edges => size.min(2 * BLOCK), Stage::Samples => size.min(SAMPLES * BLOCK), Stage::Full if holes => (md.blocks() * 512).min(size), Stage::Full => size };
+        let size = md.len();
+        let need = match stage { Stage::Edges => size.min(2 * BLOCK) + fork, Stage::Samples => size.min(SAMPLES * BLOCK), Stage::Full if holes => (md.blocks() * 512).min(size), Stage::Full => size };
         if need > self.left { return Read::Budget; }
         unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1); }
         // The edges and samples are 64 KiB each. Only a full read uses a larger buffer.
         if stage == Stage::Full && self.buf.len() < 1 << 20 { self.buf.resize(1 << 20, 0); }
         let mut h = blake3::Hasher::new();
+        h.update(&size.to_le_bytes());
+        // The resource fork is read in full with the edges: later stages see only files with equal forks.
+        if stage == Stage::Edges && fork > 0 {
+            let mut p = path.to_vec();
+            p.extend_from_slice(b"/..namedfork/rsrc");
+            let Ok(rf) = File::open(std::ffi::OsStr::from_bytes(&p)) else { return Read::Failed };
+            if rf.metadata().map(|m| m.len()).ok() != Some(fork) || !self.part(&rf, 0, fork, &mut h) { return Read::Failed; }
+        }
         let ok = match stage {
             Stage::Edges if size <= 2 * BLOCK => self.part(&f, 0, size, &mut h),
             Stage::Edges => self.part(&f, 0, BLOCK, &mut h) && self.part(&f, size - BLOCK, BLOCK, &mut h),
@@ -112,6 +123,12 @@ fn abs(t: &Tree, i: u32) -> Vec<u8> {
     let mut p = t.root.to_vec();
     for x in parts.iter().rev() { if !p.ends_with(b"/") { p.push(b'/'); } p.extend_from_slice(x); }
     p
+}
+
+/// True if node `i` is `base` or below it. A parent has a smaller ID than its children.
+fn below(t: &Tree, mut i: u32, base: u32) -> bool {
+    while i > base { i = t.nodes[i as usize].parent; }
+    i == base
 }
 
 /// One candidate: its node, and the key of its blocks. Files that share all their blocks
@@ -180,22 +197,37 @@ pub fn dupes(t: &Tree, base: u32, o: &Options) -> String {
     // they are on the disk one time, so they are not waste. One pass over the share groups.
     let group_of: HashMap<u32, usize> = groups.iter().enumerate().flat_map(|(gi, g)| g.iter().map(move |c| (c.1, gi))).collect();
     let mut shared = vec![0u64; groups.len()];
+    // Bytes of a copy that stay in use when all its names below `base` are deleted: a hard
+    // link or a clone outside `base` (or outside the scan) holds them. Key: the key of the copy.
+    let mut held: HashMap<u32, u64> = HashMap::new();
     if !groups.is_empty() {
         let mut keys: Vec<(usize, u32)> = Vec::new();
         for (flags, bytes, nodes) in t.groups() {
-            if flags & SHARE_ALLOC != 0 { continue; }
             keys.clear();
             // A node that is not in the map of whole sets has itself as its key.
             keys.extend(nodes.iter().filter_map(|&i| group_of.get(&i).map(|&gi| (gi, i))));
+            if keys.is_empty() { continue; }
             keys.sort_unstable();
             keys.dedup();
+            let outside = flags & (SHARE_MISSING | SHARE_SOFT) != 0 || nodes.iter().any(|&i| !below(t, i, base));
+            for &(_, k) in &keys { *held.entry(k).or_default() += if outside { bytes } else { 0 }; }
+            if outside || flags & SHARE_ALLOC != 0 { continue; }
             for k in keys.chunk_by(|a, b| a.0 == b.0) { shared[k[0].0] += bytes * (k.len() as u64 - 1); }
         }
     }
-    // Waste: the blocks of all copies, less the shared ones, less the one copy that stays.
+    // The bytes that come back when the names of one copy below `base` are deleted.
+    let free = |c: &Cand| {
+        // A hard link in no group: its other names are not in the scan.
+        let lone_link = t.nodes[c.0 as usize].flags & F_HARDLINK != 0 && !held.contains_key(&c.1);
+        if lone_link { 0 } else { alloc(c.0).saturating_sub(held.get(&c.1).copied().unwrap_or(0)) }
+    };
+    let any_held = groups.iter().flatten().any(|c| free(c) < alloc(c.0));
+    // Waste: the free bytes of all copies, less the shared ones, less the one copy that stays
+    // (the copy that frees the smallest number of bytes).
     let wasted: Vec<u64> = groups.iter().zip(&shared).map(|(g, &sh)| {
-        g.iter().map(|c| alloc(c.0)).sum::<u64>().saturating_sub(sh).saturating_sub(g.iter().map(|c| alloc(c.0)).max().unwrap_or(0))
+        g.iter().map(free).sum::<u64>().saturating_sub(sh).saturating_sub(g.iter().map(free).min().unwrap_or(0))
     }).collect();
+    let dirs_not_read = t.unscanned.iter().filter(|u| below(t, u.id, base)).count();
     let mut order: Vec<usize> = (0..groups.len()).collect();
     order.sort_by(|&a, &b| wasted[b].cmp(&wasted[a]).then_with(|| groups[a].cmp(&groups[b])));
     let total: u64 = wasted.iter().sum();
@@ -210,9 +242,11 @@ pub fn dupes(t: &Tree, base: u32, o: &Options) -> String {
     if !o.confirm && groups.iter().any(big) { notes.push("probable: the size, the first and last 64 KiB, and 16 samples are equal. --confirm reads the full files."); }
     if skipped > 0 { notes.push("not_checked: the read budget was used. Give a larger --max-read, or a larger --min."); }
     if failed > 0 { notes.push("files_not_read: files that could not be opened or read, or that changed after the scan. They are in no group."); }
+    if dirs_not_read > 0 { notes.push("dirs_not_read: directories and files below the path that the scan could not read. Their files are in no group."); }
+    if any_held { notes.push("Some copies have hard links or clones outside the path (or possibly outside the scan). wasted does not count the bytes that these hold."); }
     if !groups.is_empty() { notes.push("wasted: the bytes that come back if only one copy of each group stays. A clone or a hard link of a file is not a copy: it uses no more blocks."); }
-    format!("{{\"schema\":1,\"command\":\"dupes\",\"path\":{},\"scan_root\":{},\"scan_age_s\":{},\"min_size\":{},\"files\":{files},\"candidates\":{candidates},\"read_bytes\":{},\"read_budget\":{},\"complete\":{},\"wasted\":{total},\"groups\":[{}]{},\"not_checked\":{{\"groups\":{skipped},\"bytes\":{skipped_bytes},\"files_not_read\":{failed}}},\"notes\":[{}]}}",
-        esc(&t.abs_path(base)), esc(&String::from_utf8_lossy(t.root)), crate::query::age(t), o.min, r.read, o.max_read, skipped == 0 && failed == 0,
+    format!("{{\"schema\":1,\"command\":\"dupes\",\"path\":{},\"scan_root\":{},\"scan_age_s\":{},\"min_size\":{},\"files\":{files},\"candidates\":{candidates},\"read_bytes\":{},\"read_budget\":{},\"complete\":{},\"wasted\":{total},\"groups\":[{}]{},\"not_checked\":{{\"groups\":{skipped},\"bytes\":{skipped_bytes},\"files_not_read\":{failed},\"dirs_not_read\":{dirs_not_read}}},\"notes\":[{}]}}",
+        esc(&t.abs_path(base)), esc(&String::from_utf8_lossy(t.root)), crate::query::age(t), o.min, r.read, o.max_read, skipped == 0 && failed == 0 && dirs_not_read == 0,
         if rows.is_empty() { String::new() } else { format!("\n{}\n", rows.join(",\n")) },
         if groups.len() > o.limit { format!(",\"groups_more\":{}", groups.len() - o.limit) } else { String::new() },
         notes.iter().map(|x| esc(x)).collect::<Vec<_>>().join(","))

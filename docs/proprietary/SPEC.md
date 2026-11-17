@@ -307,3 +307,5 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     staged (size, 128 KiB of edges, 1 MiB of samples, and the full file only with `--confirm`),
     limited by `--max-read` (default 2 GB), not kept in the file cache of the system, and
     throttled. Clones and hard links are not copies. The command writes no file.
+    `wasted` does not count bytes that a hard link or a clone outside DIR holds. `complete` is
+    false if a file or a directory could not be read. A resource fork is part of the content.

@@ -618,17 +618,16 @@ fn cmd_dupes(a: &Args) -> i32 {
     // Each file of the minimum size must have a record in the scan.
     let a = Args { min_file: a.min_file.min(min.max(1)), ..a.clone() };
     let (mut loaded, mut note, _) = load(&a, Some(&path));
-    if loaded.tree().hdr.min_file > min.max(1) {
+    // The kept scan cannot answer: scan the directory now, in memory.
+    let why = if loaded.tree().hdr.min_file > min.max(1) { "the kept scan has no records for files this small" } else if loaded.tree().find(&path).is_none() { "the kept scan does not have this directory" } else { "" };
+    if !why.is_empty() {
         let s = run_scan(path.clone(), &a, None);
-        note = format!("\"scanned\":{{\"reason\":\"the kept scan has no records for files this small\",\"scan_ms\":{}}},", s.elapsed.as_millis());
+        note = format!("\"scanned\":{{\"reason\":\"{why}\",\"scan_ms\":{}}},", s.elapsed.as_millis());
         loaded = Loaded::Mem(Box::new(s));
     }
     let t = loaded.tree();
-    let out = match t.find(&path) {
-        Some(i) => dupes::dupes(&t, i, &dupes::Options { min, max_read: a.max_read, confirm: a.confirm, limit: a.n.unwrap_or(10).max(1) }),
-        // A directory this small has no file of the minimum size.
-        None => dupes::dupes(&t, 0, &dupes::Options { min: u64::MAX, max_read: 0, confirm: false, limit: 1 }),
-    };
+    // A scan of `path` has it as its root.
+    let out = dupes::dupes(&t, t.find(&path).unwrap_or(0), &dupes::Options { min, max_read: a.max_read, confirm: a.confirm, limit: a.n.unwrap_or(10).max(1) });
     const HEAD: &str = "{\"schema\":1,";
     emit(&match out.strip_prefix(HEAD) { Some(rest) if !note.is_empty() => format!("{HEAD}{note}{rest}"), _ => out });
     0

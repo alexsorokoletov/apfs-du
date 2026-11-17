@@ -234,3 +234,60 @@ fn a_file_that_cannot_be_read_makes_the_result_not_complete() {
     std::fs::set_permissions(format!("{d}/b"), std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(r["complete"] == false && n(&r["not_checked"], "files_not_read") == 1 && r["groups"].as_array().unwrap().is_empty(), "{r}");
 }
+
+#[test]
+fn copies_with_hard_links_outside_the_directory_waste_nothing_there() {
+    let d = case("held");
+    for s in ["in", "out"] { std::fs::create_dir_all(format!("{d}/{s}")).unwrap(); }
+    for name in ["a", "b"] {
+        std::fs::write(format!("{d}/in/{name}"), data(14)).unwrap();
+        std::fs::hard_link(format!("{d}/in/{name}"), format!("{d}/out/{name}")).unwrap();
+    }
+    // To delete a name below `in` frees nothing: the name below `out` holds the blocks.
+    let r = run(&["dupes", &format!("{d}/in"), "--min", "1M"]);
+    let g = r["groups"].as_array().unwrap();
+    assert!(g.len() == 1 && n(&g[0], "copies") == 2 && n(&g[0], "wasted") == 0 && n(&r, "wasted") == 0, "{r}");
+    assert!(r["notes"].to_string().contains("outside"), "{r}");
+    // With all names in the directory, one copy can go.
+    let r = run(&["dupes", &d, "--min", "1M"]);
+    assert!(n(&r, "wasted") >= SIZE as u64, "{r}");
+}
+
+#[test]
+fn a_directory_that_cannot_be_read_makes_the_result_not_complete() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = case("closed");
+    std::fs::create_dir_all(format!("{d}/closed")).unwrap();
+    std::fs::write(format!("{d}/a"), data(15)).unwrap();
+    std::fs::write(format!("{d}/closed/b"), data(15)).unwrap();
+    std::fs::set_permissions(format!("{d}/closed"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = run(&["dupes", &d, "--min", "1M"]);
+    std::fs::set_permissions(format!("{d}/closed"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r["complete"] == false && n(&r["not_checked"], "dirs_not_read") == 1, "{r}");
+}
+
+#[test]
+fn files_with_a_resource_fork_are_compared_with_the_fork() {
+    let d = case("fork");
+    for (name, fork) in [("a", 1u8), ("b", 1), ("c", 2)] {
+        std::fs::write(format!("{d}/{name}"), data(16)).unwrap();
+        std::fs::write(format!("{d}/{name}/..namedfork/rsrc"), vec![fork; 4096]).unwrap();
+    }
+    let r = run(&["dupes", &d, "--min", "1M", "--confirm"]);
+    let g = r["groups"].as_array().unwrap();
+    assert!(g.len() == 1 && r["complete"] == true, "{r}");
+    assert_eq!(g[0]["paths"], serde_json::json!([format!("{d}/a"), format!("{d}/b")]), "{r}");
+}
+
+#[test]
+fn a_directory_that_is_not_in_the_kept_scan_is_scanned() {
+    let d = case("newdir");
+    std::fs::write(format!("{d}/x"), data(17)).unwrap();
+    let cache = format!("{DIR2}/newdir.cache");
+    run(&["scan", &d, "--cache", &cache]);
+    std::fs::create_dir_all(format!("{d}/new")).unwrap();
+    std::fs::write(format!("{d}/new/a"), data(18)).unwrap();
+    std::fs::write(format!("{d}/new/b"), data(18)).unwrap();
+    let r = run(&["dupes", &format!("{d}/new"), "--min", "1M", "--cache", &cache]);
+    assert!(r["groups"].as_array().unwrap().len() == 1 && r["path"] == format!("{d}/new") && r["scanned"].is_object(), "{r}");
+}

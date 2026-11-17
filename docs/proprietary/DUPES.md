@@ -138,3 +138,19 @@ uses the same memory and time on a real folder (5.8 MB, 1.3 s) as before.
 Known cost: the holes of a sparse file are hashed as zeros, which uses CPU but no I/O. To
 hash only the map of the holes is faster, but two equal files with different holes would
 then not be found.
+
+## 9. Changes after the second code review (2026-11-17)
+
+Four more defects. Each one has a test now (16 tests).
+
+| Defect | Change |
+|---|---|
+| `wasted` counted copies that have a hard link or a clone outside DIR (to delete them frees nothing) | The bytes that owners outside DIR (or outside the scan) hold are not counted. The copy that stays is the one that frees the smallest number of bytes. A note tells the reader |
+| A directory that the scan could not read gave `complete: true` | `not_checked.dirs_not_read`, and `complete` is false |
+| A file with a resource fork was rejected as changed (the scan size is data fork and resource fork together) | The data fork is hashed with its length. The resource fork is read in full with the edges |
+| A directory that is not in the kept scan gave an empty result | The directory is scanned in memory (`scanned` in the result) |
+
+Measured on the full disk (5.7M entries, from a kept scan, default options): 8,503 files of
+10 MB or more, 1,380 candidates, 1.08 GB read, 4.5 s, 2.1 MB memory footprint, 332 groups.
+The full scan with the record rule of section 8: 111 MB peak (116 MB before), cache 13.9 MB
+(13.4 MB before, with 2% more entries).

@@ -214,6 +214,7 @@ fn dupes(v: &Value, out: &mut String) {
     let nc = &v["not_checked"];
     if n(nc, "groups") > 0 { let _ = writeln!(out, "Not checked: {} ({}).", plural(n(nc, "groups"), "group"), size(n(nc, "bytes"))); }
     if n(nc, "files_not_read") > 0 { let _ = writeln!(out, "Not read: {}.", plural(n(nc, "files_not_read"), "file")); }
+    if n(nc, "dirs_not_read") > 0 { let _ = writeln!(out, "Not read by the scan: {}.", plural(n(nc, "dirs_not_read"), "path")); }
     notes(v, out);
 }
 
