@@ -30,6 +30,7 @@ apfs-du tree ~/Library --depth 2
 apfs-du explain ~/Library/Caches
 apfs-du explain build-a build-b   # the bytes that the two free when both are deleted
 apfs-du diff                   # what changed between the last two kept scans
+apfs-du dupes ~/Downloads      # files with equal content that are real copies (reads file contents)
 apfs-du clean                  # delete the kept scans in the current directory
 apfs-du volume                 # container, snapshots, and the gap the scan cannot explain
 apfs-du --help                 # the full interface; sufficient for an agent
@@ -61,15 +62,26 @@ full volume.
 
 ```
 ./scripts/make-fixtures.sh     # APFS disk image with clone, hard-link, sparse, compressed cases (no sudo)
-cargo test --test fixtures     # 47 tests; expected numbers come from the fixture definition and from du
+cargo test --test dupes        # 7 tests for files with equal content
+cargo test --test fixtures     # 48 tests; expected numbers come from the fixture definition and from du
 cargo test --test delete       # predicts the reclaim, deletes, compares with the real free-space change
 ./scripts/bench.sh DIR         # compare with du, GNU du, dust, dua
 ```
+
+## Duplicates
+
+`dupes DIR` finds files with equal content that do not share blocks. It is the only command
+that reads file contents. The reads are staged: the size (no read), 128 KiB of each candidate,
+then 1 MiB of samples. The result of that is "probable"; `--confirm` reads the full files.
+`--max-read` is the read budget (default 2 GB), `--min` the smallest file (default 10 MB).
+The reads bypass the file cache of the system and use throttled I/O.
+Design and costs: [docs/proprietary/DUPES.md](docs/proprietary/DUPES.md).
 
 ## Documents
 
 - [Specification](docs/proprietary/SPEC.md)
 - [Report: measured numbers and limits](docs/proprietary/REPORT.md)
+- [`dupes`: design and costs](docs/proprietary/DUPES.md)
 - [Spike results: what the kernel returns](docs/proprietary/spike-results.md)
 - [Apple reference links](docs/apple/README.md)
 

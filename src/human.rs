@@ -199,6 +199,23 @@ fn explain(v: &Value, out: &mut String) {
     notes(v, out);
 }
 
+fn dupes(v: &Value, out: &mut String) {
+    let g = v["groups"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    let _ = writeln!(out, "{}: {} of {} and larger, {} with the size of another file. Read: {} (budget {}).",
+        s(v, "path"), plural(n(v, "files"), "file"), size(n(v, "min_size")), count(n(v, "candidates")), size(n(v, "read_bytes")), size(n(v, "read_budget")));
+    if g.is_empty() { out.push_str("No files with equal content were found.\n"); }
+    else { let _ = writeln!(out, "Wasted by copies: {}", size(n(v, "wasted"))); }
+    for it in g {
+        let _ = writeln!(out, "{:>11}  {} copies of {} ({})", size(n(it, "wasted")), n(it, "copies"), size(n(it, "size")), s(it, "certainty"));
+        for p in it["paths"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { let _ = writeln!(out, "{:>11}  {p}", ""); }
+        if n(it, "paths_more") > 0 { let _ = writeln!(out, "{:>11}  and {} more", "", count(n(it, "paths_more"))); }
+    }
+    if n(v, "groups_more") > 0 { let _ = writeln!(out, "And {} more.", plural(n(v, "groups_more"), "group")); }
+    let nc = &v["not_checked"];
+    if n(nc, "groups") > 0 { let _ = writeln!(out, "Not checked: {} ({}).", plural(n(nc, "groups"), "group"), size(n(nc, "bytes"))); }
+    notes(v, out);
+}
+
 fn diff(v: &Value, out: &mut String) {
     let d = &v["delta"];
     let _ = writeln!(out, "Change from {} to {}", s(&v["old"], "path"), s(&v["new"], "path"));
@@ -245,6 +262,7 @@ pub fn render(json: &str) -> String {
         "explain" => explain(&v, &mut out),
         "diff" => diff(&v, &mut out),
         "volume" => volume_lines(&v, &mut out),
+        "dupes" => dupes(&v, &mut out),
         "clean" => { let _ = writeln!(out, "Deleted {} ({}).", plural(n(&v, "deleted"), "kept scan file"), size(n(&v, "bytes"))); }
         _ => return json.to_string(),
     }

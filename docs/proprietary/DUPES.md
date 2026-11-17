@@ -1,6 +1,8 @@
 # `dupes`: design proposal
 
-Status: proposal, not built (2026-11-17).
+Status: built (2026-11-17), but for the store of hashes (section 2, "Repeat runs"). That
+store is a file, and the tool writes no file unless the caller gives `--keep`. It is open
+if `dupes --keep` must save the hashes.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -113,5 +115,5 @@ duplicates and the caller gives `--confirm` and a larger budget.
 | Same size, different content | Not a group; read bytes ≤ 128 KiB for each file |
 | Same size, same edges, one changed block in the middle | `probable` without `--confirm`; no group with `--confirm` |
 | Budget of 1 MiB | `complete: false`, `not_checked` is not empty |
-| Second run, no change | `read_bytes` = 0 |
+| Second run, no change | `read_bytes` = 0 (not built) |
 | `fs_usage` during a run | No write other than the hash file |

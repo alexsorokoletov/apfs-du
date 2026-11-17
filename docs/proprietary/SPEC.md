@@ -1,6 +1,6 @@
 # apfs-du specification
 
-Version: 0.6 (2026-11-17). Status: implemented; see REPORT.md for measured results.
+Version: 0.7 (2026-11-17). Status: implemented; see REPORT.md for measured results.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -104,7 +104,8 @@ tool marks the `reclaimable` value of that node as an estimate.
 
 ### 5.4 SSD
 
-- The tool reads metadata only. It never reads file contents.
+- The tool reads metadata only. It never reads file contents. The one exception is the
+  `dupes` command (amendment 18), which the caller must name.
 - There is no sort by disk order, because an SSD has no seek penalty.
 - The scan writes nothing. The tool writes one cache file only if the caller gives `--keep`
   (amendment 17). The default run has zero writes.
@@ -288,3 +289,8 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     This replaces the automatic cache of amendments 11 and 12. Costs: without `--keep`, each
     query on a large directory is a new scan; a kept scan in a directory that the caller does
     not visit again stays until the caller deletes it; the caller must not commit the file.
+18. `dupes DIR`: files with equal content that do not share blocks. DUPES.md gives the design,
+    the costs and the tests. It is the only command that reads file contents. The reads are
+    staged (size, 128 KiB of edges, 1 MiB of samples, and the full file only with `--confirm`),
+    limited by `--max-read` (default 2 GB), not kept in the file cache of the system, and
+    throttled. Clones and hard links are not copies. The command writes no file.
