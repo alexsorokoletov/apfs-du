@@ -320,7 +320,9 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
     let pure = can_share && !hard && e.ext & sys::EF_SHARES_ALL_BLOCKS != 0 && e.refcnt > 1;
     // To open a file is expensive (the kernel makes a vnode). Small files are not mapped.
     let big = e.alloc >= ctx.map_min;
-    let keep = e.alloc >= ctx.min_file;
+    // A record for a file that is large on the disk, or large for a reader (a sparse or
+    // compressed file): `dupes` and `--by logical` need it.
+    let keep = e.alloc >= ctx.min_file || (reg && e.total >= ctx.min_file);
     let node = if keep { l.new_id(ctx) } else { NONE };
     let ab = e.alloc.div_ceil(BLOCK).min(u32::MAX as u64) as u32;
     let mut flags = F_FILE;
@@ -371,6 +373,8 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
         }
     }
     if keep {
+        // The record must stay when its directory is small on the disk.
+        if e.alloc < ctx.min_file { me.flags |= F_KEEP; }
         if e.flags & sys::UF_COMPRESSED != 0 { flags |= F_COMPRESSED; }
         if dataless { flags |= F_DATALESS; }
         if e.ext & sys::EF_IS_SPARSE != 0 { flags |= F_SPARSE; }

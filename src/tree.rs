@@ -170,7 +170,8 @@ impl<'a> Tree<'a> {
 
 /// Version 2 added the share groups. A version 1 cache has none, so a set query on it gave 0.
 /// Version 3 added SHARE_HARD and the clone flag of a hard-linked file. Version 4: SHARE_ALLOC.
-const VERSION: u32 = 4;
+/// Version 5: a file with a large logical size has a record.
+const VERSION: u32 = 5;
 
 pub fn new_header() -> Header { let mut h: Header = unsafe { std::mem::zeroed() }; h.magic = MAGIC; h.version = VERSION; h }
 

@@ -213,6 +213,7 @@ fn dupes(v: &Value, out: &mut String) {
     if n(v, "groups_more") > 0 { let _ = writeln!(out, "And {} more.", plural(n(v, "groups_more"), "group")); }
     let nc = &v["not_checked"];
     if n(nc, "groups") > 0 { let _ = writeln!(out, "Not checked: {} ({}).", plural(n(nc, "groups"), "group"), size(n(nc, "bytes"))); }
+    if n(nc, "files_not_read") > 0 { let _ = writeln!(out, "Not read: {}.", plural(n(nc, "files_not_read"), "file")); }
     notes(v, out);
 }
 

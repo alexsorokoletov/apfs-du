@@ -63,7 +63,7 @@ full volume.
 
 ```
 ./scripts/make-fixtures.sh     # APFS disk image with clone, hard-link, sparse, compressed cases (no sudo)
-cargo test --test dupes        # 7 tests for files with equal content
+cargo test --test dupes        # 12 tests for files with equal content
 cargo test --test fixtures     # 52 tests; expected numbers come from the fixture definition and from du
 cargo test --test delete       # predicts the reclaim, deletes, compares with the real free-space change
 ./scripts/bench.sh DIR         # compare with du, GNU du, dust, dua

@@ -125,3 +125,112 @@ fn dupes_writes_no_file_and_needs_a_path() {
     let help = String::from_utf8_lossy(&Command::new(BIN).arg("--help").output().unwrap().stdout).to_string();
     assert!(help.contains("dupes") && help.contains("--confirm") && help.contains("--max-read"), "{help}");
 }
+
+// ---- Cases from the code review of the first version. Each one has its own directory. ----
+
+const DIR2: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/dupfx2");
+
+fn case(name: &str) -> String {
+    let d = format!("{DIR2}/{name}");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(args: &[&str]) -> Value {
+    let out = Command::new(BIN).args(args).arg("--json").current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+    let t = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(&t).unwrap_or_else(|e| panic!("{e}: {t}"))
+}
+
+/// Text that compresses well, so that `ditto --hfsCompression` stores it compressed.
+fn text() -> Vec<u8> {
+    let mut v = Vec::with_capacity(SIZE + 64);
+    let mut i = 0u32;
+    while v.len() < SIZE { v.extend_from_slice(format!("line {i} of a file that compresses well\n").as_bytes()); i += 1; }
+    v.truncate(SIZE);
+    v
+}
+
+#[test]
+fn compressed_files_are_read_and_not_taken_for_holes() {
+    let d = case("compressed");
+    let mut v = text();
+    for name in ["a", "b"] {
+        if name == "b" { v[100_000] ^= 0xFF; }
+        std::fs::write(format!("{d}/src-{name}"), &v).unwrap();
+        // --noclone: on one volume, ditto makes a clone and does not compress.
+        assert!(Command::new("ditto").args(["--noclone", "--hfsCompression", &format!("{d}/src-{name}"), &format!("{d}/{name}")]).status().unwrap().success());
+        std::fs::remove_file(format!("{d}/src-{name}")).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert!(std::fs::metadata(format!("{d}/{name}")).unwrap().blocks() * 512 < (SIZE as u64) / 2, "the fixture file is not compressed");
+    }
+    // The files are small on the disk, but their logical size is over the limit: they are candidates.
+    let r = run(&["dupes", &d, "--min", "1M"]);
+    assert!(r["candidates"].as_u64().unwrap() == 2 && r["groups"].as_array().unwrap().len() == 1, "{r}");
+    // One byte between the samples is different: with --confirm they are not equal.
+    let r = run(&["dupes", &d, "--min", "1M", "--confirm"]);
+    assert!(r["groups"].as_array().unwrap().is_empty() && r["complete"] == true, "{r}");
+}
+
+#[test]
+fn copies_that_share_most_blocks_waste_only_the_blocks_they_do_not_share() {
+    use std::os::unix::fs::FileExt;
+    let d = case("partial");
+    std::fs::write(format!("{d}/a"), data(11)).unwrap();
+    assert!(Command::new("cp").args(["-c", &format!("{d}/a"), &format!("{d}/b")]).status().unwrap().success());
+    // Write one byte again with the same value: the content is equal, one block is not shared.
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(format!("{d}/b")).unwrap();
+    let mut one = [0u8; 1];
+    f.read_at(&mut one, 5 << 20).unwrap();
+    f.write_at(&one, 5 << 20).unwrap();
+    f.sync_all().unwrap();
+    let r = run(&["dupes", &d, "--min", "1M", "--confirm"]);
+    let g = r["groups"].as_array().unwrap();
+    assert!(g.len() == 1 && n(&g[0], "copies") == 2, "{r}");
+    assert!(n(&g[0], "wasted") > 0 && n(&g[0], "wasted") <= 1 << 20, "wasted must be the blocks that are not shared: {r}");
+}
+
+#[test]
+fn a_kept_scan_of_a_parent_gives_only_paths_below_the_directory() {
+    let d = case("scope");
+    std::fs::create_dir_all(format!("{d}/inner")).unwrap();
+    std::fs::write(format!("{d}/a"), data(12)).unwrap();
+    assert!(Command::new("cp").args(["-c", &format!("{d}/a"), &format!("{d}/inner/a")]).status().unwrap().success());
+    std::fs::write(format!("{d}/inner/b"), data(12)).unwrap();
+    let cache = format!("{DIR2}/scope.cache");
+    run(&["scan", &d, "--cache", &cache]);
+    let r = run(&["dupes", &format!("{d}/inner"), "--min", "1M", "--cache", &cache]);
+    let g = r["groups"].as_array().unwrap();
+    assert_eq!(g.len(), 1, "{r}");
+    assert_eq!(g[0]["paths"], serde_json::json!([format!("{d}/inner/a"), format!("{d}/inner/b")]), "{r}");
+}
+
+#[test]
+fn sparse_files_with_few_blocks_are_candidates_by_their_logical_size() {
+    use std::os::unix::fs::FileExt;
+    let d = case("sparse");
+    for name in ["a", "b"] {
+        let f = std::fs::File::create(format!("{d}/{name}")).unwrap();
+        f.set_len(64 << 20).unwrap();
+        f.write_at(&[7u8; 32 << 10], 0).unwrap();
+        f.sync_all().unwrap();
+    }
+    let r = run(&["dupes", &d, "--confirm"]);
+    let g = r["groups"].as_array().unwrap();
+    assert!(g.len() == 1 && n(&g[0], "size") == 64 << 20 && g[0]["certainty"] == "confirmed", "{r}");
+    // The holes are not read, and the waste is the blocks on the disk, not the logical size.
+    assert!(n(&r, "read_bytes") <= 4 << 20 && n(&g[0], "wasted") <= 1 << 20, "{r}");
+}
+
+#[test]
+fn a_file_that_cannot_be_read_makes_the_result_not_complete() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = case("unreadable");
+    std::fs::write(format!("{d}/a"), data(13)).unwrap();
+    std::fs::write(format!("{d}/b"), data(13)).unwrap();
+    std::fs::set_permissions(format!("{d}/b"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = run(&["dupes", &d, "--min", "1M"]);
+    std::fs::set_permissions(format!("{d}/b"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(r["complete"] == false && n(&r["not_checked"], "files_not_read") == 1 && r["groups"].as_array().unwrap().is_empty(), "{r}");
+}

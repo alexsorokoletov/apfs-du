@@ -117,3 +117,24 @@ duplicates and the caller gives `--confirm` and a larger budget.
 | Budget of 1 MiB | `complete: false`, `not_checked` is not empty |
 | Second run, no change | `read_bytes` = 0 (not built) |
 | `fs_usage` during a run | No write other than the hash file |
+
+## 8. Changes after the code review (2026-11-17)
+
+A review of the first version (Codex) found five defects. Each one has a test now.
+
+| Defect | Change |
+|---|---|
+| A compressed file was hashed as zeros with `--confirm` (false "confirmed") | Holes are skipped only for a file that the scan marks as sparse and not compressed |
+| `wasted` counted blocks that the copies share (a clone with one changed block) | `wasted` = blocks of all copies, less the shared blocks, less one copy |
+| With a kept scan of a parent, a path outside DIR was read and shown | The file that stands for a set of clones is one below DIR |
+| Sparse and compressed files were not candidates | The scan keeps a record for a file whose logical size reaches `--min-file` (cache version 5) |
+| A file that could not be read was dropped with no sign | `not_checked.files_not_read`, and `complete` is false |
+
+Measured (M1 Max, one thread): memory 2.4 MB peak for the test disks. The hash runs at
+1.7 GB for each second (8 GiB of holes of two sparse files in 4.9 s CPU, no I/O). The read
+buffer is 64 KiB; it grows to 1 MiB only for a full read. The scan with the new record rule
+uses the same memory and time on a real folder (5.8 MB, 1.3 s) as before.
+
+Known cost: the holes of a sparse file are hashed as zeros, which uses CPU but no I/O. To
+hash only the map of the holes is faster, but two equal files with different holes would
+then not be found.
