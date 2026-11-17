@@ -261,5 +261,10 @@ These points changed after the spike and the first real scans. REPORT.md gives t
       `--help` explains them.
     - A negative gap does not suggest `--exact` when the scan used `--exact`.
     - The cache format is version 3. A cache of an older version is not used.
+    - One name, `rest`, for the bytes of a directory that are not in its listed items. `tree`
+      has `rest` with `bytes`, `not_shown`, `not_shown_bytes`, `shared_between_children` and
+      `small_files` (`other` and `omitted` are removed). A `rest` row of `top` has
+      `shared_between_children`. `top --files` has a last `rest` row for the bytes that are in
+      no file row.
     - Scan memory on the full Data volume with the share groups is measured: 116.3 MB peak
       (5.58M entries, 503,000 full clones, 2 threads, 171 s), cache 13.4 MB. V8 passes.

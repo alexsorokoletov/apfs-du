@@ -51,9 +51,12 @@ OUTPUT
   a terminal. To force one: --json, --text, --format json|text, or APFS_DU_FORMAT.
   JSON has exact bytes. Text has rounded sizes in decimal units (1 MB = 1,000,000).
   Fields:
-  kind         file, dir, or rest. rest (path "dir/*", or "*" for PATH) = the part of dir
-               that is not in its listed items: small files, and blocks that the items
-               of dir share with each other.
+  kind         file, dir, or rest.
+  rest         The bytes of a directory that are not in its listed items. top: a row
+               (path "dir/*", or "*" for PATH). tree: a field of each directory.
+               Parts: shared_between_children (blocks that the items share with each
+               other; free when all of them are deleted), small_files (files below
+               --min-file), and in tree not_shown (items cut by -n or --min).
   flags        clone, hard_link, sparse, compressed, dataless, unscanned, other_volume.
   exact        false = the value is a range from reclaimable to reclaimable_max.
   shared_with  explain: the items that use the same blocks, with the shared bytes.
@@ -62,8 +65,6 @@ OUTPUT
   live         explain FILE, read now: frees_now (bytes free at once; snapshots can hold
                the others), links (hard-link names), clones (files with these blocks,
                this file included; 1 = no clone).
-  other, omitted  tree: bytes of a directory that are not in the children shown, and
-               the number of children not shown.
   scan_root, scan_age_s  The scan that gave the answer.
   volume       snapshots: null = the count cannot be read. volume_used is read now;
                reconcile.volume_used_at_scan was read when the scan ran.

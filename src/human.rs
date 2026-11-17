@@ -91,9 +91,13 @@ fn tree_rows(v: &Value, name: &str, depth: usize, out: &mut String) {
     row(out, v, &format!("{}{}", "  ".repeat(depth), name));
     let Some(ch) = v["children"].as_array() else { return };
     for c in ch { tree_rows(c, s(c, "name"), depth + 1, out); }
-    if n(v, "omitted") > 0 || n(v, "other") > 0 {
-        let what = match n(v, "omitted") { 0 => "(small files and shared blocks)".to_string(), k => format!("({k} more items, small files, shared blocks)") };
-        let _ = writeln!(out, "{:>11}  {:>9}  {}{what}", size(n(v, "other")), "", "  ".repeat(depth + 1));
+    let r = &v["rest"];
+    if r.is_object() {
+        let mut what: Vec<String> = Vec::new();
+        if n(r, "not_shown") > 0 { what.push(format!("{} not shown: {}", plural(n(r, "not_shown"), "item"), size(n(r, "not_shown_bytes")))); }
+        if n(r, "shared_between_children") > 0 { what.push(format!("shared between the items above: {}", size(n(r, "shared_between_children")))); }
+        if n(r, "small_files") > 0 { what.push(format!("small files: {}", size(n(r, "small_files")))); }
+        let _ = writeln!(out, "{:>11}  {:>9}  {}(rest: {})", size(n(r, "bytes")), "", "  ".repeat(depth + 1), what.join(", "));
     }
 }
 

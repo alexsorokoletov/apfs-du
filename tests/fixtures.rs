@@ -167,6 +167,7 @@ fn top_files_finds_the_largest_files() {
     let items = v["items"].as_array().unwrap();
     assert_eq!(items.len(), 3);
     assert!(items.iter().all(|i| n(i, "allocated") == 64 * MB && i["kind"] == "file"));
+    assert!(items.iter().all(|i| i["kind"] != "rest"));
 }
 
 #[test]
@@ -176,7 +177,7 @@ fn tree_obeys_depth_and_limits() {
     let ch = v["children"].as_array().unwrap();
     assert_eq!(ch.len(), 3);
     assert!(ch.iter().all(|c| c.get("children").is_none()));
-    assert!(n(&v, "omitted") >= 3);
+    assert!(n(&v["rest"], "not_shown") >= 3 && n(&v["rest"], "not_shown_bytes") > 0 && v.get("omitted").is_none() && v.get("other").is_none(), "{v}");
     let (_, v2) = run(&["tree", ROOT, "--depth", "2", "--cache", CACHE]);
     let plain = v2["children"].as_array().unwrap().iter().find(|c| c["name"] == "plain").unwrap();
     assert!(plain["children"].as_array().unwrap().iter().any(|c| c["name"] == "big.bin"));
@@ -319,8 +320,8 @@ fn small_directory_is_folded_into_its_parent_but_still_answerable() {
     assert!(ch.iter().all(|c| c["name"] != "compressed"));
     // Its bytes are not lost: they are in the total of the parent.
     let listed: u64 = ch.iter().map(|c| n(c, "reclaimable")).sum();
-    assert_eq!(n(&v, "other"), n(&v, "reclaimable") - listed);
-    assert!(n(&v, "other") >= du_bytes("compressed"));
+    assert_eq!(n(&v["rest"], "bytes"), n(&v, "reclaimable") - listed);
+    assert!(n(&v["rest"], "small_files") >= du_bytes("compressed"), "{v}");
     // A question about it gets a live answer.
     let e = explain("compressed");
     assert_eq!(e["source"], "live");
@@ -594,7 +595,10 @@ fn explain_of_a_set_gives_the_bytes_that_the_set_frees_together() {
 fn top_tells_why_the_rows_do_not_add_up() {
     scan();
     let (_, v) = run(&["top", &format!("{ROOT}/clones"), "--files", "--cache", CACHE]);
-    assert!(v["items"].as_array().unwrap().is_empty() && strs(&v["notes"]).contains("--by allocated"), "{v}");
+    // No file frees bytes alone. One row of kind rest holds the 64 MB, so the rows add up.
+    let it = v["items"].as_array().unwrap();
+    assert!(it.len() == 1 && it[0]["kind"] == "rest" && it[0]["path"] == "*" && n(&it[0], "reclaimable") == 64 * MB && n(&it[0], "shared_between_children") == 64 * MB, "{v}");
+    assert!(strs(&v["notes"]).contains("--by allocated"), "{v}");
     let (_, v) = run(&["top", &format!("{ROOT}/hardlinks"), "--by", "allocated", "--cache", CACHE]);
     assert!(n(&v, "shown") > n(&v, "total") && strs(&v["notes"]).contains("hard-linked"), "{v}");
     let (_, v) = run(&["top", &format!("{ROOT}/xclone"), "--cache", CACHE]);
@@ -723,4 +727,26 @@ fn help_explains_the_scan_counters() {
     for w in ["full_clones", "part_clones", "not_mapped", "shared_inside", "500,000"] { assert!(text.contains(w), "help has no '{w}'"); }
     let v = scan();
     for k in ["full_clones", "part_clones", "hard_link_names", "part_clones_not_mapped"] { assert!(v["sharing"][k].is_u64(), "no sharing.{k}: {v}"); }
+}
+
+#[test]
+fn rest_is_one_name_in_tree_and_top_and_tells_what_the_bytes_are() {
+    scan();
+    // xclone: dirA and dirB share 8 MB. The 8 MB are in no child.
+    let (_, v) = run(&["tree", &format!("{ROOT}/xclone"), "--depth", "1", "--cache", CACHE]);
+    let r = &v["rest"];
+    assert!(n(r, "bytes") == 8 * MB && n(r, "shared_between_children") == 8 * MB && n(r, "not_shown") == 0 && r.get("small_files").is_none(), "{v}");
+    let (_, v) = run(&["top", &format!("{ROOT}/xclone"), "--cache", CACHE]);
+    let row = v["items"].as_array().unwrap().iter().find(|i| i["kind"] == "rest").unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(n(row, "shared_between_children"), 8 * MB, "{v}");
+    // plain/small: 200 small files, nothing shared.
+    let (_, v) = run(&["tree", &format!("{ROOT}/plain"), "--depth", "1", "--cache", CACHE]);
+    let r = &v["rest"];
+    assert!(n(r, "small_files") > 0 && r.get("shared_between_children").is_none() && n(r, "bytes") == n(r, "small_files"), "{v}");
+    // A directory with nothing left over has no rest.
+    let (_, v) = run(&["tree", &format!("{ROOT}/plain/a/b/c"), "--depth", "1", "--cache", CACHE]);
+    assert!(v.get("rest").is_none(), "{v}");
+    let out = Command::new(BIN).arg("--help").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("other, omitted") && text.contains("shared_between_children"), "{text}");
 }

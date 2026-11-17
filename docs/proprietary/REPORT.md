@@ -223,7 +223,9 @@ The causes, and what changed (SPEC.md amendment 16):
   raw bytes in the notes of the text output, scan counters with no description, and a hint
   for `--exact` after a scan with `--exact`.
 
-Not changed: one name for `other` and `rest`, and a finder for files with equal content (it
+`other` and `omitted` of `tree` are now `rest`, the same name as in `top`, with its parts.
+
+Not changed: a finder for files with equal content (it
 must read file contents, which section 5.4 of the specification does not permit).
 
 Two defects in the size model were found when the test disk was made, before the agents ran:

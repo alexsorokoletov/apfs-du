@@ -69,11 +69,12 @@ pub fn age(t: &Tree) -> u64 {
 
 // ---------- top ----------
 
-struct Item { node: u32, rest: bool, val: u64, reclaim: u64, alloc: u64, logical: u64, uncertain: u64, shared_out: u64, files: u32 }
+struct Item { node: u32, rest: bool, /// rest: the bytes that children share with each other.
+    shared: u64, val: u64, reclaim: u64, alloc: u64, logical: u64, uncertain: u64, shared_out: u64, files: u32 }
 
 fn item(t: &Tree, i: u32, m: Metric) -> Item {
     let n = &t.nodes[i as usize];
-    Item { node: i, rest: false, val: m.of(n), reclaim: n.reclaim, alloc: n.alloc, logical: n.logical, uncertain: n.uncertain, shared_out: n.shared_out, files: n.files }
+    Item { node: i, rest: false, shared: 0, val: m.of(n), reclaim: n.reclaim, alloc: n.alloc, logical: n.logical, uncertain: n.uncertain, shared_out: n.shared_out, files: n.files }
 }
 
 /// The part of directory `d` that its listed children do not cover (small files, shared blocks).
@@ -85,7 +86,41 @@ fn rest_of(t: &Tree, d: u32, m: Metric) -> Item {
         r = r.saturating_sub(k.reclaim); a = a.saturating_sub(k.alloc); l = l.saturating_sub(k.logical); u = u.saturating_sub(k.uncertain); f = f.saturating_sub(k.files);
     }
     let val = match m { Metric::Reclaim => r, Metric::Alloc => a, Metric::Logical => l };
-    Item { node: d, rest: true, val, reclaim: r, alloc: a, logical: l, uncertain: u, shared_out: 0, files: f }
+    Item { node: d, rest: true, shared: 0, val, reclaim: r, alloc: a, logical: l, uncertain: u, shared_out: 0, files: f }
+}
+
+/// For each directory of `dirs`: the reclaimable bytes that its children share with each
+/// other. These are the groups with all items below the directory and not in one child.
+/// One pass over the groups.
+fn shared_between(t: &Tree, dirs: &[u32]) -> HashMap<u32, u64> {
+    let mut sum: HashMap<u32, u64> = dirs.iter().map(|&d| (d, 0)).collect();
+    if sum.is_empty() { return sum; }
+    for (flags, bytes, nodes) in t.groups() {
+        if flags & (SHARE_MISSING | SHARE_SOFT) != 0 { continue; }
+        // The lowest directory above all the nodes. A parent has a smaller ID than its children.
+        let mut a = nodes[0];
+        for &n in &nodes[1..] {
+            let mut b = n;
+            while a != b { if a > b { a = t.nodes[a as usize].parent; } else { b = t.nodes[b as usize].parent; } }
+        }
+        if let Some(v) = sum.get_mut(&a) { *v += bytes; }
+    }
+    sum
+}
+
+/// True if node `i` is `d` or below it.
+fn below(t: &Tree, d: u32, mut i: u32) -> bool {
+    loop { if i == d { return true; } if i == 0 { return false; } i = t.nodes[i as usize].parent; }
+}
+
+/// The sums of all files below `base` that have a record: (reclaimable, allocated, logical, files).
+fn file_sums(t: &Tree, base: u32) -> (u64, u64, u64, u32) {
+    let (mut s, mut stack) = ((0, 0, 0, 0), vec![base]);
+    while let Some(i) = stack.pop() {
+        let n = &t.nodes[i as usize];
+        if n.flags & F_DIR != 0 { stack.extend(t.children(i)); } else { s.0 += n.reclaim; s.1 += n.alloc; s.2 += n.logical; s.3 += n.files; }
+    }
+    s
 }
 
 fn splittable(t: &Tree, it: &Item, m: Metric) -> bool {
@@ -106,7 +141,11 @@ fn item_json(t: &Tree, it: &Item, base: u32) -> String {
     let mut path = t.rel_path(it.node, base);
     let k = if it.rest { path = if path.is_empty() { "*".into() } else { format!("{path}/*") }; "rest" } else { kind(n) };
     let mut s = format!("{{\"path\":{},\"kind\":\"{k}\",{}", esc(&path), sizes(it.reclaim, it.alloc, it.logical, it.uncertain, it.shared_out));
+    // A rest row of shared blocks has no allocated or logical bytes of its own: the rows of
+    // the items hold them. A 0 there reads as an error.
+    if it.rest { s = s.replace(",\"allocated\":0", "").replace(",\"logical\":0", ""); }
     if k != "file" { s += &format!(",\"files\":{}", it.files); }
+    if it.shared > 0 { s += &format!(",\"shared_between_children\":{}", it.shared); }
     if !it.rest { s += &flags_json(n.flags & !(F_DIR | F_FILE)); }
     s + "}"
 }
@@ -138,13 +177,27 @@ pub fn top(t: &Tree, base: u32, n: usize, m: Metric, files_only: bool) -> String
     }
     let mut keyed: Vec<(String, Item)> = items.into_iter().map(|it| (t.rel_path(it.node, base), it)).collect();
     keyed.sort_by(|a, b| b.1.val.cmp(&a.1.val).then_with(|| a.0.cmp(&b.0)).then(a.1.rest.cmp(&b.1.rest)));
-    let shown: u64 = keyed.iter().take(n).map(|x| x.1.val).sum();
-    let rows: Vec<String> = keyed.iter().take(n).map(|x| item_json(t, &x.1, base)).collect();
+    keyed.truncate(n);
+    let shown: u64 = keyed.iter().map(|x| x.1.val).sum();
+    if files_only {
+        // One last row for the bytes that no file row can hold: shared blocks, and files with
+        // no record. With it, the rows of all files add up to the total.
+        let (b, f) = (&t.nodes[base as usize], file_sums(t, base));
+        let mut r = Item { node: base, rest: true, shared: 0, val: 0, reclaim: b.reclaim.saturating_sub(f.0), alloc: b.alloc.saturating_sub(f.1), logical: b.logical.saturating_sub(f.2), uncertain: 0, shared_out: 0, files: b.files.saturating_sub(f.3) };
+        r.val = match m { Metric::Reclaim => r.reclaim, Metric::Alloc => r.alloc, Metric::Logical => r.logical };
+        if r.val > 0 && b.flags & F_DIR != 0 { keyed.push((String::new(), r)); }
+    }
+    let rest_dirs: Vec<u32> = keyed.iter().filter(|x| x.1.rest).map(|x| x.1.node).collect();
+    let between = shared_between(t, &rest_dirs);
+    for x in keyed.iter_mut().filter(|x| x.1.rest) {
+        // In the files view the rest row stands for the full tree below the base.
+        x.1.shared = if files_only { t.groups().filter(|g| g.0 & (SHARE_MISSING | SHARE_SOFT) == 0 && g.2.iter().all(|&i| below(t, base, i))).map(|g| g.1).sum::<u64>().min(x.1.reclaim) } else { between[&x.1.node] };
+    }
+    let rows: Vec<String> = keyed.iter().map(|x| item_json(t, &x.1, base)).collect();
     let mut notes: Vec<&str> = Vec::new();
-    if files_only { notes.push("Only files with a record of their own are rows (default: 1 MB and larger, see --min-file). With --by reclaimable, a file that frees nothing alone (clone, hard link) is not a row: use --by allocated."); }
-    let shared_kids = |d: u32| t.children(d).any(|c| t.nodes[c as usize].shared_out > 0);
-    if keyed.iter().take(n).any(|x| x.1.shared_out > 0) { notes.push("shared_outside bytes become free only together with the partners. Partners: apfs-du explain PATH. Value of a set: apfs-du explain PATH1 PATH2 ..."); }
-    if keyed.iter().take(n).any(|x| x.1.rest && shared_kids(x.1.node)) { notes.push("kind rest holds blocks that items of the directory share with each other: they become free when all those items are deleted."); }
+    if files_only { notes.push("Only files with a record of their own are rows (default: 1 MB and larger, see --min-file). With --by reclaimable, a file that frees nothing alone (clone, hard link) is not a row: use --by allocated. The last row, kind rest, holds the bytes that are in no file row."); }
+    if keyed.iter().any(|x| x.1.shared_out > 0) { notes.push("shared_outside bytes become free only together with the partners. Partners: apfs-du explain PATH. Value of a set: apfs-du explain PATH1 PATH2 ..."); }
+    if keyed.iter().any(|x| x.1.shared > 0) { notes.push("kind rest, shared_between_children: blocks that items of the directory share with each other. They become free when all those items are deleted. The groups: apfs-du explain DIR (shared_inside)."); }
     if shown > total { notes.push("shown is larger than total: each row counts a hard-linked file in full, the total counts it one time."); }
     format!("{{\"schema\":1,\"command\":\"top\",\"base\":{},\"by\":\"{}\",\"scan_root\":{},\"scan_age_s\":{},\"total\":{},\"shown\":{},\"items\":[\n{}\n]{}}}",
         esc(&t.abs_path(base)), m.name(), esc(&String::from_utf8_lossy(t.root)), age(t), total, shown, rows.join(",\n"),
@@ -153,7 +206,22 @@ pub fn top(t: &Tree, base: u32, n: usize, m: Metric, files_only: bool) -> String
 
 // ---------- tree ----------
 
-fn tree_node(t: &Tree, i: u32, depth: u32, n: usize, min: u64, m: Metric, top: bool, out: &mut String) {
+/// The children of `i` that the tree shows, in the order of the output.
+fn shown_children(t: &Tree, i: u32, n: usize, min: u64, m: Metric) -> Vec<u32> {
+    let mut ch: Vec<u32> = t.children(i).filter(|&c| m.of(&t.nodes[c as usize]) >= min).collect();
+    if m != Metric::Reclaim { ch.sort_by(|&a, &b| m.of(&t.nodes[b as usize]).cmp(&m.of(&t.nodes[a as usize])).then_with(|| t.name(a).cmp(t.name(b)))); }
+    ch.truncate(n);
+    ch
+}
+
+/// The directories for which the tree shows children.
+fn open_dirs(t: &Tree, i: u32, depth: u32, n: usize, min: u64, m: Metric, out: &mut Vec<u32>) {
+    if t.nodes[i as usize].flags & F_DIR == 0 || depth == 0 { return; }
+    out.push(i);
+    for c in shown_children(t, i, n, min, m) { open_dirs(t, c, depth - 1, n, min, m, out); }
+}
+
+fn tree_node(t: &Tree, i: u32, depth: u32, n: usize, min: u64, m: Metric, top: bool, between: &HashMap<u32, u64>, out: &mut String) {
     let nd = &t.nodes[i as usize];
     out.push('{');
     if !top { out.push_str(&format!("\"name\":{},\"kind\":\"{}\",", esc(&String::from_utf8_lossy(t.name(i))), kind(nd))); }
@@ -161,23 +229,33 @@ fn tree_node(t: &Tree, i: u32, depth: u32, n: usize, min: u64, m: Metric, top: b
     if nd.flags & F_DIR != 0 { out.push_str(&format!(",\"files\":{}", nd.files)); }
     out.push_str(&flags_json(nd.flags & !(F_DIR | F_FILE)));
     if nd.flags & F_DIR != 0 && depth > 0 {
-        let mut ch: Vec<u32> = t.children(i).filter(|&c| m.of(&t.nodes[c as usize]) >= min).collect();
-        if m != Metric::Reclaim { ch.sort_by(|&a, &b| m.of(&t.nodes[b as usize]).cmp(&m.of(&t.nodes[a as usize])).then_with(|| t.name(a).cmp(t.name(b)))); }
-        let shown = ch.len().min(n);
-        let sum: u64 = ch[..shown].iter().map(|&c| m.of(&t.nodes[c as usize])).sum();
+        let ch = shown_children(t, i, n, min, m);
+        let sum: u64 = ch.iter().map(|&c| m.of(&t.nodes[c as usize])).sum();
         out.push_str(",\"children\":[");
-        for (k, &c) in ch[..shown].iter().enumerate() {
+        for (k, &c) in ch.iter().enumerate() {
             out.push_str(if k == 0 { "\n" } else { ",\n" });
-            tree_node(t, c, depth - 1, n, min, m, false, out);
+            tree_node(t, c, depth - 1, n, min, m, false, between, out);
         }
-        out.push_str(&format!("],\"omitted\":{},\"other\":{}", nd.child_count as usize - shown, m.of(nd).saturating_sub(sum)));
+        out.push(']');
+        // rest: the bytes of the directory that are not in the children shown.
+        let all: u64 = t.children(i).map(|c| m.of(&t.nodes[c as usize])).sum();
+        let (bytes, hidden) = (m.of(nd).saturating_sub(sum), nd.child_count as usize - ch.len());
+        if bytes > 0 || hidden > 0 {
+            let shared = if m == Metric::Reclaim { between.get(&i).copied().unwrap_or(0) } else { 0 };
+            let small = m.of(nd).saturating_sub(all).saturating_sub(shared);
+            out.push_str(&format!(",\"rest\":{{\"bytes\":{bytes},\"not_shown\":{hidden}"));
+            for (name, v) in [("not_shown_bytes", all - sum), ("shared_between_children", shared), ("small_files", small)] { if v > 0 { out.push_str(&format!(",\"{name}\":{v}")); } }
+            out.push('}');
+        }
     }
     out.push('}');
 }
 
 pub fn tree(t: &Tree, base: u32, depth: u32, n: usize, min: u64, m: Metric) -> String {
     let mut body = String::new();
-    tree_node(t, base, depth, n, min, m, true, &mut body);
+    let mut dirs = Vec::new();
+    if m == Metric::Reclaim { open_dirs(t, base, depth, n, min, m, &mut dirs); }
+    tree_node(t, base, depth, n, min, m, true, &shared_between(t, &dirs), &mut body);
     format!("{{\"schema\":1,\"command\":\"tree\",\"path\":{},\"by\":\"{}\",\"scan_root\":{},\"scan_age_s\":{},{}", esc(&t.abs_path(base)), m.name(), esc(&String::from_utf8_lossy(t.root)), age(t), &body[1..])
 }
 
@@ -301,8 +379,7 @@ const GROUP_PATHS: usize = 4;
 /// `,"shared_inside":[...]`: the groups of items below directory `d` that share blocks only
 /// with each other. Largest first.
 fn inside_json(t: &Tree, d: u32) -> String {
-    let below = |mut i: u32| loop { if i == d { return true; } if i == 0 { return false; } i = t.nodes[i as usize].parent; };
-    let mut g: Vec<(u64, u32, &[u32])> = t.groups().filter(|(f, _, nodes)| f & SHARE_MISSING == 0 && nodes.iter().all(|&x| below(x))).map(|(f, b, nodes)| (b, f, nodes)).collect();
+    let mut g: Vec<(u64, u32, &[u32])> = t.groups().filter(|(f, _, nodes)| f & SHARE_MISSING == 0 && nodes.iter().all(|&x| below(t, d, x))).map(|(f, b, nodes)| (b, f, nodes)).collect();
     if g.is_empty() { return String::new(); }
     g.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(b.2)));
     let rows: Vec<String> = g.iter().take(GROUPS).map(|&(bytes, flags, nodes)| {
@@ -323,7 +400,7 @@ pub fn explain_node(t: &Tree, i: u32, live: Option<&Live>, source: &str) -> Stri
         pj += &ij;
         let r = rest_of(t, i, Metric::Reclaim);
         if r.reclaim > 0 && t.children(i).any(|c| t.nodes[c as usize].shared_out > 0) {
-            more.push(format!("{} bytes of the reclaimable value are not in one child item: blocks that items in this directory share with each other, and small files. tree shows them as other, top as kind rest.", r.reclaim));
+            more.push(format!("{} bytes of the reclaimable value are not in one child item: blocks that items in this directory share with each other, and small files. tree and top show them as rest.", r.reclaim));
         }
     }
     let a = About { reclaim: n.reclaim, uncertain: n.uncertain, shared_out: n.shared_out, alloc: n.alloc, logical: n.logical, flags: n.flags, links: live.map_or(0, |l| l.nlink), snapshots: t.hdr.snapshots, whole, frees_now: live.map(|l| l.private) };
