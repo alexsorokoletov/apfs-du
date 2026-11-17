@@ -141,7 +141,8 @@ fn scan(v: &Value, out: &mut String) {
             Some(f) => { let _ = writeln!(out, "Saved. top, tree and explain use it for {}, then they scan again.", age(f)); }
             None => out.push_str("Saved. top, tree and explain use it until you run scan again.\n"),
         }
-        if let Some(e) = v["cache"]["expires_in_s"].as_u64() { let _ = writeln!(out, "The saved scan holds names of files. It is deleted after {}. To delete it now: apfs-du clean", age(e)); }
+        let _ = writeln!(out, "File: {}", s(&v["cache"], "path"));
+        let _ = writeln!(out, "It holds names of your files and directories. Delete it when you are done: apfs-du clean");
     } else {
         out.push_str("Not saved: no file was written. To save the scan for queries: add --keep\n");
     }

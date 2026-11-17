@@ -30,7 +30,7 @@ apfs-du tree ~/Library --depth 2
 apfs-du explain ~/Library/Caches
 apfs-du explain build-a build-b   # the bytes that the two free when both are deleted
 apfs-du diff                   # what changed between the last two kept scans
-apfs-du clean                  # delete all kept scans now
+apfs-du clean                  # delete the kept scans in the current directory
 apfs-du volume                 # container, snapshots, and the gap the scan cannot explain
 apfs-du --help                 # the full interface; sufficient for an agent
 ```
@@ -97,14 +97,20 @@ Force one with `--json`, `--text`, `--format json|text` or `APFS_DU_FORMAT`.
 A scan holds the names of your directories and of your large files. That is private data, so
 the default is: no file. `top`, `tree` and `explain` scan the path and answer from memory.
 
-`--keep` saves the scan in `~/Library/Caches/apfs-du/` (owner only). Each run of the tool deletes
-kept scans older than 24 hours (`APFS_DU_CACHE_TTL` sets seconds). `apfs-du clean` deletes all of
-them now. A file that you name with `--cache FILE` is yours: the tool does not delete it.
+`--keep` saves the scan in the current directory as `apfs-du-scan-<id>.cache` (owner only). The
+file is in plain view on purpose: you, or the agent that made it, see it as a new file and delete
+it. `apfs-du clean` deletes the kept scans of the current directory. A run of the tool in that
+directory also deletes kept scans older than 24 hours (`APFS_DU_CACHE_TTL` sets seconds).
+Queries find a kept scan only from the directory that holds it. The tool has no central cache
+directory. Do not commit the file: it holds the names of your files.
+A query writes only with `--keep`. A file that you name with `--cache FILE` is yours: the tool
+does not delete it.
 
 ## Cache age
 
 `top`, `tree` and `explain` read a kept scan that covers the path. If it is older than 60 seconds
-they scan the path again first and say so. `--max-age 5m`, `--max-age 0` or `--max-age never` change
+they scan the path again, answer from memory, and say so. They write the new scan only with
+`--keep`. `--max-age 5m`, `--max-age 0` or `--max-age never` change
 the limit. A scan of a full volume is not started again automatically: you get a warning with
 the age.
 If no kept scan covers the path, a query scans it first. A query never starts a scan of a large full

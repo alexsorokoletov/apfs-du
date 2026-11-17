@@ -45,7 +45,7 @@ COMMANDS
                    all of it is deleted ("together").
   diff [OLD NEW]   What changed between two cache files. With no arguments: the last
                    two kept scans of the same PATH.
-  clean            Delete all kept scans now.
+  clean            Delete the kept scans in the current directory now.
   volume [PATH]    Container size, free space, snapshots, and the gap between the scan
                    and the bytes the volume uses (gap = snapshots, purgeable, metadata).
 
@@ -84,8 +84,10 @@ OPTIONS
   --depth D        tree: levels below PATH (default 2).
   --min SIZE       tree: hide items smaller than SIZE (example: 100M).
   --keep           scan, top, tree, explain: save the scan as a cache file (it holds
-                   names of files and directories). It is deleted after 24 hours.
-                   In ~/Library/Caches/apfs-du/; APFS_DU_CACHE_DIR sets another place.
+                   names of files and directories) in the current directory:
+                   ./apfs-du-scan-ID.cache. Queries find it only from that directory.
+                   Delete it when you are done (apfs-du clean). A run of the tool
+                   in that directory deletes it after 24 hours.
   --cache FILE     Cache file to write or read, in place of the default one.
   --no-cache       Read no kept scan: scan PATH now and answer from memory.
   --max-age AGE    top, tree, explain: the oldest cache to use (default 60s).
@@ -241,53 +243,47 @@ fn canon(p: &str) -> Vec<u8> {
     if b == b"/" { DATA.as_bytes().to_vec() } else { b.to_vec() }
 }
 
-/// Home directory of the current user. There is no fallback to a shared directory.
-fn home() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) { return Some(PathBuf::from(h)); }
-    let pw = unsafe { libc::getpwuid(libc::getuid()) };
-    if pw.is_null() || unsafe { (*pw).pw_dir.is_null() } { return None; }
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_bytes())))
+/// Name of a kept scan. It is in the current directory, where the caller sees it as a new
+/// file and can delete it. Only files with this name are read or deleted by the tool.
+const KEPT: &str = "apfs-du-scan-";
+
+/// The kept scans (and their ".prev" copies) in the current directory. Only a regular file
+/// of this user that no other user can read or write counts: a file that a different user
+/// put there (a shared directory) is never read or deleted.
+fn kept_files() -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::read_dir(".").into_iter().flatten().flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(KEPT) && (n.ends_with(".cache") || n.ends_with(".prev"))))
+        .map(|e| e.path())
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|md| md.file_type().is_file() && md.uid() == unsafe { libc::getuid() } && md.mode() & 0o077 == 0))
+        .collect()
 }
 
-fn cache_dir() -> PathBuf {
-    // APFS_DU_CACHE_DIR: another directory for the caches. The same owner and mode checks apply.
-    if let Some(d) = std::env::var_os("APFS_DU_CACHE_DIR").filter(|d| !d.is_empty()) { return PathBuf::from(d); }
-    home().unwrap_or_else(|| fail("cannot find the home directory; give --cache FILE or --no-cache")).join("Library/Caches/apfs-du")
-}
-
-/// Makes the default cache directory (owner only) and checks that it is a real directory of this user.
-/// The cache holds file paths, which are private data.
-fn secure_cache_dir(d: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d);
-    let md = std::fs::symlink_metadata(d).map_err(|e| format!("cannot make cache directory {}: {e}", d.display()))?;
-    if !md.file_type().is_dir() || md.uid() != unsafe { libc::getuid() } {
-        return Err(format!("cache directory {} is not a directory of this user; give --cache FILE or --no-cache", d.display()));
-    }
-    if md.mode() & 0o077 != 0 { let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)); }
-    Ok(())
+/// The path for a new kept scan. Refused in a directory of a different user, or one that
+/// other users can write to: there, another user can put a file in its place.
+fn default_cache(root: &[u8]) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let cwd = std::env::current_dir().unwrap_or_else(|e| fail(&format!("cannot find the current directory: {e}")));
+    let ok = std::fs::metadata(&cwd).is_ok_and(|md| md.uid() == unsafe { libc::getuid() } && md.mode() & 0o022 == 0);
+    if !ok { fail(&format!("--keep: {} is not a directory of this user alone (other users can write to it). Run in a directory of your own, or give --cache FILE", cwd.display())); }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in root { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    cwd.join(format!("{KEPT}{h:016x}.cache"))
 }
 
 fn cache_ttl() -> u64 { std::env::var("APFS_DU_CACHE_TTL").ok().and_then(|x| x.parse().ok()).unwrap_or(CACHE_TTL) }
 
-/// Deletes the files in the cache directory that are older than `ttl` seconds (0 = all).
-/// Returns the number of files and their bytes. The cache holds names of files: it must not
-/// stay on the disk for longer than the caller asked.
+/// Deletes the kept scans in the current directory that are older than `ttl` seconds
+/// (0 = all). Returns the number of files and their bytes. A kept scan holds names of files:
+/// it must not stay on the disk for longer than the caller asked.
 fn delete_caches(ttl: u64) -> (u64, u64) {
-    let dir = match std::env::var_os("APFS_DU_CACHE_DIR").filter(|d| !d.is_empty()) { Some(d) => PathBuf::from(d), None => match home() { Some(h) => h.join("Library/Caches/apfs-du"), None => return (0, 0) } };
     let (mut count, mut bytes) = (0, 0);
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Ok(md) = e.metadata() else { continue };
+    for p in kept_files() {
+        let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
         let old = md.modified().ok().and_then(|m| m.elapsed().ok()).is_none_or(|d| d.as_secs() >= ttl);
-        if md.is_file() && old && std::fs::remove_file(e.path()).is_ok() { count += 1; bytes += md.len(); }
+        if md.is_file() && old && std::fs::remove_file(&p).is_ok() { count += 1; bytes += md.len(); }
     }
     (count, bytes)
-}
-
-fn default_cache(root: &[u8]) -> PathBuf {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in root { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
-    cache_dir().join(format!("{h:016x}.cache"))
 }
 
 /// Finds the cache that covers `path`.
@@ -299,27 +295,24 @@ fn find_cache(path: Option<&[u8]>, fresh: Option<u64>) -> Result<PathBuf, String
     let mut best: Option<((bool, usize, u64), PathBuf)> = None;
     // A scan stops at mount points. A cache of another volume does not hold this path.
     let mount = path.and_then(sys::volume_info).map(|v| v.mount);
-    if let Ok(rd) = std::fs::read_dir(cache_dir()) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("cache") { continue; }
-            let Ok(m) = Mapped::open(&p) else { continue };
-            let Ok(t) = m.tree() else { continue };
-            let rank = match path {
-                Some(q) if !t.covers(q) || mount.as_ref().is_some_and(|m| m.as_bytes() != t.mount) => continue,
-                Some(_) => {
-                    let len = if t.root == DATA.as_bytes() { 0 } else { t.root.len() };
-                    let wide = fresh.is_some_and(|max| query::age(&t) <= max);
-                    (wide, if wide { usize::MAX - len } else { len }, t.hdr.scanned_at)
-                }
-                None => (false, 0, t.hdr.scanned_at),
-            };
-            if best.as_ref().map_or(true, |b| rank > b.0) { best = Some((rank, p)); }
-        }
+    for p in kept_files() {
+        if p.extension().and_then(|x| x.to_str()) != Some("cache") { continue; }
+        let Ok(m) = Mapped::open(&p) else { continue };
+        let Ok(t) = m.tree() else { continue };
+        let rank = match path {
+            Some(q) if !t.covers(q) || mount.as_ref().is_some_and(|m| m.as_bytes() != t.mount) => continue,
+            Some(_) => {
+                let len = if t.root == DATA.as_bytes() { 0 } else { t.root.len() };
+                let wide = fresh.is_some_and(|max| query::age(&t) <= max);
+                (wide, if wide { usize::MAX - len } else { len }, t.hdr.scanned_at)
+            }
+            None => (false, 0, t.hdr.scanned_at),
+        };
+        if best.as_ref().map_or(true, |b| rank > b.0) { best = Some((rank, p)); }
     }
     best.map(|b| b.1).ok_or_else(|| match path {
-        Some(q) => format!("no scan covers {}. Run: apfs-du scan {}", String::from_utf8_lossy(q), String::from_utf8_lossy(q)),
-        None => "no kept scan found. Give a PATH, or run: apfs-du scan PATH --keep".to_string(),
+        Some(q) => format!("no kept scan in the current directory covers {}. Run here: apfs-du scan {} --keep", String::from_utf8_lossy(q), String::from_utf8_lossy(q)),
+        None => "no kept scan in the current directory. Give a PATH, or run here: apfs-du scan PATH --keep".to_string(),
     })
 }
 
@@ -385,13 +378,12 @@ fn cmd_scan(a: &Args) -> i32 {
     let mut cache_json = "null,\"cache_hint\":\"Not saved: no file was written. To save the scan (24 h) so that top, tree and explain answer at once: add --keep\"".to_string();
     if a.keep || a.cache.is_some() {
         let path = a.cache.clone().unwrap_or_else(|| default_cache(&s.root));
-        if a.cache.is_none() { secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e)); }
         let len = save(&t, &path);
         // A query does not scan a large full volume again: that scan is long and loads the machine.
         let fresh = match a.max_age { Some(max) if !is_big_volume(&s.root) => max.to_string(), _ => "null".into() };
         // A file that the caller names with --cache is not deleted by the tool.
         let expires = if a.cache.is_none() { cache_ttl().to_string() } else { "null".into() };
-        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh},\"expires_in_s\":{expires}}}", esc(&path.to_string_lossy()));
+        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh},\"expires_in_s\":{expires},\"note\":\"This file holds names of your files and directories. Delete it when you are done: apfs-du clean (run in this directory)\"}}", esc(&path.to_string_lossy()));
     }
     let secs = s.elapsed.as_secs_f64().max(1e-9);
     let top: Vec<String> = t.children(0).take(10).map(|c| {
@@ -457,16 +449,15 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
             if !is_dir(p) { fail(&format!("{} is a file. Use explain for one file.", show(p))); }
             if is_big_volume(p) { fail(&format!("{} is a large full volume. A query does not start a scan of it (minutes, loads the machine). Run: apfs-du scan {} --keep", show(p), show(p))); }
             let s = run_scan(p.to_vec(), a, None);
-            let why = if a.no_cache { "--no-cache: no cache was read or written" } else if a.keep { "no kept scan covers this path. The scan is saved now (--keep)" } else { "no kept scan covers this path. No file was written. For many queries on a large directory, add --keep one time" };
-            if a.keep {
-                secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e));
-                save(&s.tree(), &default_cache(&s.root));
-            }
+            let why = if a.no_cache { "--no-cache: no cache was read or written" } else if a.keep { "no kept scan covers this path. The scan is saved now in the current directory (--keep). It holds names of files: delete it when you are done with apfs-du clean" } else { "no kept scan covers this path. No file was written. For many queries on a large directory, add --keep one time" };
+            if a.keep { save(&s.tree(), &default_cache(&s.root)); }
             let note = format!("\"scanned\":{{\"reason\":\"{why}\",\"scan_ms\":{}}},", s.elapsed.as_millis());
             return (Loaded::Mem(Box::new(s)), note, "live");
         }
     };
-    let mut m = Mapped::open(&cpath).unwrap_or_else(|e| fail(&e));
+    let m = Mapped::open(&cpath).unwrap_or_else(|e| fail(&e));
+    // The result names the kept scan that answered, so the caller knows that the file is there.
+    if a.cache.is_none() { note = format!("\"kept_scan\":{},", esc(&cpath.file_name().unwrap_or_default().to_string_lossy())); }
     // The cache is too old: scan again, or tell the reader. A cache file that the caller
     // names is used as it is, unless the caller also gives --max-age.
     let old = { let t = m.tree().unwrap_or_else(|e| fail(&e)); (query::age(&t), t.root.to_vec(), t.hdr) };
@@ -480,9 +471,10 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
             let again = Args { min_file: old.2.min_file, exact: old.2.flags & tree::HEADER_EXACT != 0, ..a.clone() };
             let s = run_scan(old.1, &again, None);
             drop(m);
-            save(&s.tree(), &cpath);
-            m = Mapped::open(&cpath).unwrap_or_else(|e| fail(&e));
-            note = format!("\"rescanned\":{{\"old_age_s\":{},\"max_age_s\":{max},\"scan_ms\":{}}},", old.0, s.elapsed.as_millis());
+            // The file is written again only if the caller asks for it now.
+            if a.keep { save(&s.tree(), &cpath); }
+            let note = format!("\"rescanned\":{{\"old_age_s\":{},\"max_age_s\":{max},\"scan_ms\":{},\"saved\":{}}},", old.0, s.elapsed.as_millis(), a.keep);
+            return (Loaded::Mem(Box::new(s)), note, "live");
         }
     }
     (Loaded::Map(m), note, "cache")

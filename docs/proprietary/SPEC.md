@@ -269,16 +269,22 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     - Scan memory on the full Data volume with the share groups is measured: 116.3 MB peak
       (5.58M entries, 503,000 full clones, 2 threads, 171 s), cache 13.4 MB. V8 passes.
 17. No file unless the caller asks. A scan holds the names of directories and of large files,
-    also from folders that macOS protects (if the terminal has Full Disk Access). The cache
-    directory does not have that protection. So:
+    also from folders that macOS protects (if the terminal has Full Disk Access). So:
     - `scan`, `top`, `tree` and `explain` write no file by default. A query with no kept scan
       scans the path and answers from memory (`scanned`). This is also true for a set of paths.
-    - `--keep` saves the scan. `--cache FILE` also writes, to the file that the caller names.
-    - Each run deletes kept scans older than 24 hours (`APFS_DU_CACHE_TTL`, in seconds).
-      `clean` deletes all kept scans. A file named with `--cache` is not deleted.
-    - The scan result gives `cache.expires_in_s`, or `cache_hint` when nothing was saved.
-    - A kept scan of a directory that is older than `--max-age` is made again and saved again,
-      because the caller asked for the file.
+    - `--keep` saves the scan in the current directory as `apfs-du-scan-<id>.cache`, mode 600.
+      The file is in plain view: the caller sees it as a new file and deletes it. There is no
+      central cache directory and no `APFS_DU_CACHE_DIR`. Queries look for kept scans only in
+      the current directory, and only at files with that name.
+    - `--cache FILE` on `scan` also writes, to the file that the caller names.
+    - A query writes only with `--keep`. A kept scan of a directory that is older than
+      `--max-age` is made again in memory (`rescanned`, with `saved`).
+    - `clean` deletes the kept scans of the current directory. Each run also deletes those
+      older than 24 hours (`APFS_DU_CACHE_TTL`, in seconds). Only files named `apfs-du-scan-*`
+      are deleted. A file named with `--cache` is not deleted.
+    - The scan result gives `cache.path`, `cache.expires_in_s` and a note to delete the file,
+      or `cache_hint` when nothing was saved. A query that reads a kept scan gives `kept_scan`.
     - `--no-cache` means: read no kept scan.
-    This replaces the automatic cache of amendments 11 and 12. The cost: without `--keep`,
-    each query on a large directory is a new scan.
+    This replaces the automatic cache of amendments 11 and 12. Costs: without `--keep`, each
+    query on a large directory is a new scan; a kept scan in a directory that the caller does
+    not visit again stays until the caller deletes it; the caller must not commit the file.
