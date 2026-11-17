@@ -252,6 +252,9 @@ const KEPT: &str = "apfs-du-scan-";
 /// put there (a shared directory) is never read or deleted.
 fn kept_files() -> Vec<PathBuf> {
     use std::os::unix::fs::MetadataExt;
+    // In a directory that other users can write to, a file with the name of a kept scan can
+    // be the file of a different user: nothing there is read or deleted.
+    if !own_dir(Path::new(".")) { return Vec::new(); }
     std::fs::read_dir(".").into_iter().flatten().flatten()
         .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(KEPT) && (n.ends_with(".cache") || n.ends_with(".prev"))))
         .map(|e| e.path())
@@ -259,13 +262,17 @@ fn kept_files() -> Vec<PathBuf> {
         .collect()
 }
 
+/// A directory of this user that no other user can write to.
+fn own_dir(d: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(d).is_ok_and(|md| md.is_dir() && md.uid() == unsafe { libc::getuid() } && md.mode() & 0o022 == 0)
+}
+
 /// The path for a new kept scan. Refused in a directory of a different user, or one that
 /// other users can write to: there, another user can put a file in its place.
 fn default_cache(root: &[u8]) -> PathBuf {
-    use std::os::unix::fs::MetadataExt;
     let cwd = std::env::current_dir().unwrap_or_else(|e| fail(&format!("cannot find the current directory: {e}")));
-    let ok = std::fs::metadata(&cwd).is_ok_and(|md| md.uid() == unsafe { libc::getuid() } && md.mode() & 0o022 == 0);
-    if !ok { fail(&format!("--keep: {} is not a directory of this user alone (other users can write to it). Run in a directory of your own, or give --cache FILE", cwd.display())); }
+    if !own_dir(&cwd) { fail(&format!("--keep: {} is not a directory of this user alone (other users can write to it). Run in a directory of your own, or give --cache FILE", cwd.display())); }
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in root { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
     cwd.join(format!("{KEPT}{h:016x}.cache"))
@@ -297,7 +304,7 @@ fn find_cache(path: Option<&[u8]>, fresh: Option<u64>) -> Result<PathBuf, String
     let mount = path.and_then(sys::volume_info).map(|v| v.mount);
     for p in kept_files() {
         if p.extension().and_then(|x| x.to_str()) != Some("cache") { continue; }
-        let Ok(m) = Mapped::open(&p) else { continue };
+        let Ok(m) = Mapped::open(&p, true) else { continue };
         let Ok(t) = m.tree() else { continue };
         let rank = match path {
             Some(q) if !t.covers(q) || mount.as_ref().is_some_and(|m| m.as_bytes() != t.mount) => continue,
@@ -383,7 +390,7 @@ fn cmd_scan(a: &Args) -> i32 {
         let fresh = match a.max_age { Some(max) if !is_big_volume(&s.root) => max.to_string(), _ => "null".into() };
         // A file that the caller names with --cache is not deleted by the tool.
         let expires = if a.cache.is_none() { cache_ttl().to_string() } else { "null".into() };
-        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh},\"expires_in_s\":{expires},\"note\":\"This file holds names of your files and directories. Delete it when you are done: apfs-du clean (run in this directory)\"}}", esc(&path.to_string_lossy()));
+        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh},\"expires_in_s\":{expires},\"note\":\"This file holds names of your files and directories. Delete it when you are done: apfs-du clean (run in this directory). The tool deletes it after the expiry only when it runs in this directory again\"}}", esc(&path.to_string_lossy()));
     }
     let secs = s.elapsed.as_secs_f64().max(1e-9);
     let top: Vec<String> = t.children(0).take(10).map(|c| {
@@ -455,7 +462,7 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
             return (Loaded::Mem(Box::new(s)), note, "live");
         }
     };
-    let m = Mapped::open(&cpath).unwrap_or_else(|e| fail(&e));
+    let m = Mapped::open(&cpath, a.cache.is_none()).unwrap_or_else(|e| fail(&e));
     // The result names the kept scan that answered, so the caller knows that the file is there.
     if a.cache.is_none() { note = format!("\"kept_scan\":{},", esc(&cpath.file_name().unwrap_or_default().to_string_lossy())); }
     // The cache is too old: scan again, or tell the reader. A cache file that the caller
@@ -559,7 +566,7 @@ fn cmd_diff(a: &Args) -> i32 {
         }
         _ => usage("diff takes two cache files, or one PATH, or nothing"),
     };
-    let (ma, mb) = (Mapped::open(&old).unwrap_or_else(|e| fail(&e)), Mapped::open(&new).unwrap_or_else(|e| fail(&e)));
+    let (ma, mb) = (Mapped::open(&old, a.pos.len() != 2 && a.cache.is_none()).unwrap_or_else(|e| fail(&e)), Mapped::open(&new, a.pos.len() != 2 && a.cache.is_none()).unwrap_or_else(|e| fail(&e)));
     let (ta, tb) = (ma.tree().unwrap_or_else(|e| fail(&e)), mb.tree().unwrap_or_else(|e| fail(&e)));
     emit(&query::diff(&ta, &tb, 0, 0, a.n.unwrap_or(10).max(1), a.by));
     0
@@ -568,7 +575,7 @@ fn cmd_diff(a: &Args) -> i32 {
 fn cmd_volume(a: &Args) -> i32 {
     let path = a.pos.first().map(|s| canon(s));
     let cache = match &a.cache { Some(c) => Some(c.clone()), None => find_cache(path.as_deref(), None).ok() };
-    let m = cache.and_then(|c| Mapped::open(&c).ok());
+    let m = cache.and_then(|c| Mapped::open(&c, a.cache.is_none()).ok());
     let t = m.as_ref().and_then(|m| m.tree().ok());
     let target = path.unwrap_or_else(|| t.as_ref().map(|t| t.root.to_vec()).unwrap_or_else(|| DATA.as_bytes().to_vec()));
     let vol = sys::volume_info(&target).unwrap_or_else(|| fail("cannot read volume data"));

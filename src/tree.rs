@@ -1,5 +1,4 @@
 //! The scan result (tree) and its cache file.
-use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 
@@ -174,9 +173,15 @@ pub fn new_header() -> Header { let mut h: Header = unsafe { std::mem::zeroed() 
 pub struct Mapped { ptr: *mut libc::c_void, len: usize }
 
 impl Mapped {
-    pub fn open(path: &std::path::Path) -> Result<Mapped, String> {
-        let f = File::open(path).map_err(|e| format!("cannot open cache {}: {e}", path.display()))?;
-        let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+    /// `private`: the file must be a regular file of this user that no other user can read
+    /// or write, and not a symlink. The check is on the open file, so the file cannot be
+    /// changed for a different one between the check and the read.
+    pub fn open(path: &std::path::Path, private: bool) -> Result<Mapped, String> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(if private { libc::O_NOFOLLOW } else { 0 }).open(path).map_err(|e| format!("cannot open cache {}: {e}", path.display()))?;
+        let md = f.metadata().map_err(|e| e.to_string())?;
+        if private && (!md.file_type().is_file() || md.uid() != unsafe { libc::getuid() } || md.mode() & 0o077 != 0) { return Err(format!("{} is not a private file of this user", path.display())); }
+        let len = md.len() as usize;
         if len < 128 { return Err(format!("{} is not an apfs-du cache", path.display())); }
         let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
         if ptr == libc::MAP_FAILED { return Err("mmap failed".into()); }
@@ -190,13 +195,15 @@ impl Mapped {
         if hdr.magic != MAGIC || hdr.version != VERSION { return Err("not an apfs-du cache, or a different version; run scan again".into()); }
         let n = hdr.node_count as usize;
         let u = hdr.unscanned_count as usize;
-        let o_nodes = 128;
-        let o_un = o_nodes + n * 64;
-        let o_share = o_un + u * 8;
-        let o_names = o_share + hdr.share_words as usize * 4;
-        let o_root = o_names + hdr.names_len as usize;
-        let o_mount = o_root + hdr.root_len as usize;
-        if o_names > self.len || o_mount + hdr.mount_len as usize != self.len || n == 0 { return Err("cache file is damaged; run scan again".into()); }
+        let o_nodes = 128usize;
+        // Checked sums: a damaged or hostile header must not give an offset that wraps.
+        let sizes = [n.checked_mul(64), u.checked_mul(8), (hdr.share_words as usize).checked_mul(4), usize::try_from(hdr.names_len).ok(), Some(hdr.root_len as usize), Some(hdr.mount_len as usize)];
+        let mut offs = [o_nodes; 7];
+        for (k, s) in sizes.iter().enumerate() {
+            offs[k + 1] = s.and_then(|s| offs[k].checked_add(s)).ok_or("cache file is damaged; run scan again")?;
+        }
+        let [_, o_un, o_share, o_names, o_root, o_mount, end] = offs;
+        if end != self.len || n == 0 { return Err("cache file is damaged; run scan again".into()); }
         unsafe {
             Ok(Tree {
                 hdr,
