@@ -36,8 +36,10 @@ fn predict(mnt: &str, sub: &str) -> (u64, u64) {
     let cache = format!("{DIR}/target/del.cache");
     let st = Command::new(BIN).args(["scan", mnt, "--cache", &cache]).output().unwrap();
     assert!(st.status.success());
-    let out = Command::new(BIN).args(["explain", &format!("{mnt}/{sub}"), "--cache", &cache]).output().unwrap();
+    let paths: Vec<String> = sub.split(' ').map(|s| format!("{mnt}/{s}")).collect();
+    let out = Command::new(BIN).arg("explain").args(&paths).args(["--cache", &cache]).output().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let v = if paths.len() > 1 { &v["together"] } else { &v };
     (v["reclaimable"].as_u64().unwrap(), v["reclaimable_max"].as_u64().unwrap())
 }
 
@@ -60,6 +62,8 @@ dd if=/dev/urandom of=$R/mod/b.bin bs=1m count=2 conv=notrunc 2>/dev/null
 mkdir -p $R/x/dirA $R/x/dirB; rnd $R/x/dirA/x.bin 4; cp -c $R/x/dirA/x.bin $R/x/dirB/x.bin; rnd $R/x/dirB/own.bin 2
 mkdir -p $R/hc/sub; rnd $R/hc/v.bin 4; ln $R/hc/v.bin $R/hc/sub/v2.bin; cp -c $R/hc/v.bin $R/hc/copy.bin
 mkdir -p $R/hc2/sub; rnd $R/hc2/v.bin 4; ln $R/hc2/v.bin $R/hc2/sub/v2.bin; cp -c $R/hc2/v.bin $R/hc2/copy.bin
+mkdir -p $R/set/a $R/set/b $R/set/c $R/set/d; rnd $R/set/a/x.bin 4; cp -c $R/set/a/x.bin $R/set/b/x.bin; rnd $R/set/b/own.bin 2
+rnd $R/set/c/h.bin 4; ln $R/set/c/h.bin $R/set/d/h2.bin; cp -c $R/set/a/x.bin $R/set/d/x3.bin
 mkdir $R/sparse; mkfile -n 200m $R/sparse/s.bin; dd if=/dev/urandom of=$R/sparse/s.bin bs=1m count=1 conv=notrunc 2>/dev/null
 mkdir $R/comp target/del-src; perl -e 'print "the quick brown fox jumps over the lazy dog\n" x 190650' > target/del-src/t.txt
 ditto --hfsCompression target/del-src/t.txt $R/comp/t.txt; rm -rf target/del-src
@@ -81,12 +85,16 @@ ditto --hfsCompression target/del-src/t.txt $R/comp/t.txt; rm -rf target/del-src
         ("mod/b.bin", Some(2 * MB)),         // changed clone: only its private blocks
         ("mod", Some(8 * MB)),               // the last owner of all blocks
     ];
+    // Sets: the paths are deleted together. `explain PATH1 PATH2 ...` must predict the sum.
+    //   set/a + set/b: the clone x.bin has a third owner in set/d, so only own.bin (2 MB).
+    //   then set/c + set/d: the two names of h.bin (4 MB) and the last clone of x.bin (4 MB).
+    let sets: [(&str, Option<u64>); 2] = [("set/a set/b", Some(2 * MB)), ("set/c set/d", Some(8 * MB))];
     let mut report = String::new();
     let mut worst = 0f64;
-    for (sub, expect) in cases {
+    for (sub, expect) in sets.into_iter().chain(cases) {
         let (lo, hi) = predict(&mnt, sub);
         let before = settled(&mnt);
-        sh(&format!("rm -rf 'target/del/{sub}'"));
+        for one in sub.split(' ') { sh(&format!("rm -rf 'target/del/{one}'")); }
         let after = settled(&mnt);
         let actual = before.saturating_sub(after);
         let nearest = actual.clamp(lo, hi);

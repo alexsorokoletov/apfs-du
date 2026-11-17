@@ -38,6 +38,10 @@ const MAGIC: [u8; 8] = *b"APFSDU01";
 pub const HEADER_VOLUME_ROOT: u32 = 1;
 /// The scan read the block addresses of all files that can share blocks (`--exact`).
 pub const HEADER_EXACT: u32 = 2;
+/// Share group: the bytes are only possibly free (a scan of a part of a volume).
+pub const SHARE_SOFT: u32 = 1;
+/// Share group: some owners of the blocks are not in the scan.
+pub const SHARE_MISSING: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -62,7 +66,9 @@ pub struct Header {
     pub min_file: u64,
     pub skipped_other: u32,
     pub skipped_dataless: u32,
-    pub pad: [u8; 8],
+    /// Length of the share section, in 32-bit words.
+    pub share_words: u32,
+    pub pad: [u8; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<Header>() == 128 && std::mem::size_of::<Node>() == 64);
@@ -72,6 +78,9 @@ pub struct Tree<'a> {
     pub hdr: Header,
     pub nodes: &'a [Node],
     pub unscanned: &'a [Unread],
+    /// Groups of nodes that share blocks. One group: node count, flags (SHARE_*), bytes (low
+    /// word, high word), then the node IDs in ascending order.
+    pub share: &'a [u32],
     pub names: &'a [u8],
     pub root: &'a [u8],
     pub mount: &'a [u8],
@@ -115,6 +124,19 @@ impl<'a> Tree<'a> {
         }
         Some(cur)
     }
+    /// The share groups: (flags, bytes, node IDs).
+    pub fn groups(&self) -> impl Iterator<Item = (u32, u64, &'a [u32])> + '_ {
+        let s = self.share;
+        let mut p = 0usize;
+        std::iter::from_fn(move || {
+            if p + 4 > s.len() { return None; }
+            let n = s[p] as usize;
+            if p + 4 + n > s.len() { return None; }
+            let g = (s[p + 1], s[p + 2] as u64 | (s[p + 3] as u64) << 32, &s[p + 4..p + 4 + n]);
+            p += 4 + n;
+            Some(g)
+        })
+    }
     pub fn covers(&self, path: &[u8]) -> bool {
         let root = self.root;
         path == root || (path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/'))) || root == b"/System/Volumes/Data"
@@ -129,6 +151,7 @@ impl<'a> Tree<'a> {
         f.write_all(bytes_of(std::slice::from_ref(&self.hdr)))?;
         f.write_all(bytes_of(self.nodes))?;
         f.write_all(bytes_of(self.unscanned))?;
+        f.write_all(bytes_of(self.share))?;
         f.write_all(self.names)?;
         f.write_all(self.root)?;
         f.write_all(self.mount)?;
@@ -163,15 +186,17 @@ impl Mapped {
         let u = hdr.unscanned_count as usize;
         let o_nodes = 128;
         let o_un = o_nodes + n * 64;
-        let o_names = o_un + u * 8;
+        let o_share = o_un + u * 8;
+        let o_names = o_share + hdr.share_words as usize * 4;
         let o_root = o_names + hdr.names_len as usize;
         let o_mount = o_root + hdr.root_len as usize;
-        if o_mount + hdr.mount_len as usize != self.len || n == 0 { return Err("cache file is damaged; run scan again".into()); }
+        if o_names > self.len || o_mount + hdr.mount_len as usize != self.len || n == 0 { return Err("cache file is damaged; run scan again".into()); }
         unsafe {
             Ok(Tree {
                 hdr,
                 nodes: std::slice::from_raw_parts(b.as_ptr().add(o_nodes) as *const Node, n),
                 unscanned: std::slice::from_raw_parts(b.as_ptr().add(o_un) as *const Unread, u),
+                share: std::slice::from_raw_parts(b.as_ptr().add(o_share) as *const u32, hdr.share_words as usize),
                 names: &b[o_names..o_root],
                 root: &b[o_root..o_mount],
                 mount: &b[o_mount..],

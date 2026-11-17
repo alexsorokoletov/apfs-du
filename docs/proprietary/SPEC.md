@@ -1,6 +1,6 @@
 # apfs-du specification
 
-Version: 0.3 (2026-11-16). Status: implemented; see REPORT.md for measured results.
+Version: 0.4 (2026-11-16). Status: implemented; see REPORT.md for measured results.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -72,7 +72,7 @@ tool marks the `reclaimable` value of that node as an estimate.
 
 ## 4. Agent surface
 
-- Sub-commands: `scan`, `top`, `tree`, `explain <path>`, `diff`.
+- Sub-commands: `scan`, `top`, `tree`, `explain <path>...`, `diff`, `volume`.
 - JSON output with a schema version. The order of the output is deterministic.
 - Output format (amendment 8): JSON for an agent or a pipe, text for a person in a terminal.
 - Limits that control output size: top-N, depth, minimum size.
@@ -222,3 +222,24 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     first and say so (`scanned`). `explain` of one file reads only that file. A query never
     starts a scan of a full volume: the caller must run `scan`. `APFS_DU_CACHE_DIR` sets
     another cache directory; the owner and mode checks stay.
+13. Tests with agents (Codex, opencode with a DeepSeek model; 12 sessions on a synthetic disk)
+    gave these changes. REPORT.md section 8 gives the results.
+    - `scan` has no default path. A scan of the full disk must name `/`. A hint in the output
+      always names the path to scan.
+    - An option that the command does not use is a usage error (exit code 2).
+    - `--no-cache` on `top`, `tree` and `explain`: no cache is read or written. The tool scans
+      the path and answers from memory. Not for a full volume.
+    - Results have `scan_root`. `top` has `notes` when its rows do not add up to the total.
+      `explain` has notes for sparse and compressed files, for hard links, and for a directory
+      whose children share blocks with each other. `live.ext_flags` is removed.
+14. Partner list. The cache has a section with share groups: the nodes that share blocks, and
+    the bytes. A file with no record stands for its directory. A group inside one node is not
+    stored, and groups with the same nodes are one group. `explain` gives `shared_with` (the
+    10 largest partners). Cost: 4 bytes for each member in the scan, plus 16 bytes for each
+    group in the cache.
+15. `explain PATH1 PATH2 ...` gives `together`: the bytes that the set frees when all of it is
+    deleted. This is the sum of the items plus the groups whose owners are all in the set and
+    not in one item. A path below another path of the set is not counted two times. A path with
+    no record (small file, small directory) is counted with its own value from a live read.
+    All paths must be in one scan; the tool does not start a scan for a set. The delete test
+    (V2) checks two sets against the real change of free space.

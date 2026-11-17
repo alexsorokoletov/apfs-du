@@ -15,7 +15,7 @@
 //! - A set of pure clones (identical extents) is one owner with N members. One member is mapped.
 //! - A hard-linked file is one owner with N names.
 use crate::sys::{self, Entry, ExtentReader};
-use crate::tree::{Node, Unread, F_CLONE, F_COMPRESSED, F_DATALESS, F_DIR, F_FILE, F_HARDLINK, F_OTHER_VOLUME, F_SPARSE, F_UNREADABLE};
+use crate::tree::{Node, Unread, SHARE_MISSING, SHARE_SOFT, F_CLONE, F_COMPRESSED, F_DATALESS, F_DIR, F_FILE, F_HARDLINK, F_OTHER_VOLUME, F_SPARSE, F_UNREADABLE};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -36,12 +36,13 @@ pub struct Options {
 #[derive(Default)]
 pub struct Stats { pub entries: u64, pub dirs: u64, pub skipped_other: u32, pub skipped_dataless: u32, pub clone_files: u64, pub changed_clone_files: u64, pub hard_link_names: u64, pub extents: u64, pub unmapped_files: u64, pub small_not_mapped: u64, pub backoffs: u64 }
 
-pub struct ScanOut { pub nodes: Vec<Node>, pub names: Vec<u8>, pub unscanned: Vec<Unread>, pub stats: Stats }
+pub struct ScanOut { pub nodes: Vec<Node>, pub names: Vec<u8>, pub unscanned: Vec<Unread>, pub share: Vec<u32>, pub stats: Stats }
 
 const NONE: u32 = u32::MAX;
 const HARD_KEY: u64 = 1 << 63;
 const PURE_KEY: u64 = 1 << 62;
 const BLOCK: u64 = 4096;
+const HARD_CLONE: u32 = 1 << 31;
 /// Internal flag: this node, or a node below it, must stay in the result (not read, other volume, ...).
 const F_KEEP: u16 = 1 << 9;
 /// The bits above hold the index of the thread whose buffer has the name.
@@ -104,7 +105,8 @@ fn kind_of(key: u64) -> Kind { if key & HARD_KEY != 0 { Kind::Hard } else if key
 /// One name of an owner of blocks. An owner is a hard-linked file, a set of pure clones, or one file.
 /// The kind is in the top bits of `key`. The record is small because a disk can have millions.
 /// `a`: Hard, Pure = number of names or clones the owner has; File = node ID of the file (or NONE).
-/// `b`: File = blocks the kernel calls private; Hard = 1 if the file is also a clone; Pure = 0.
+///      Hard: the top bit (HARD_CLONE) tells that the file is also a clone.
+/// `b`: File = blocks the kernel calls private; Hard, Pure = node ID of the file (or NONE).
 struct Member { key: u64, dir: u32, a: u32, alloc_blocks: u32, b: u32 }
 
 /// One physical run of blocks of an owner.
@@ -330,7 +332,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
         let key = e.fileid | HARD_KEY;
         if can_share && big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
         // b = 1: the file is also one of a set of clones, and the clone count of the set includes it.
-        l.members.push(Member { key, dir, a: e.nlink, alloc_blocks: ab, b: (can_share && e.refcnt > 1) as u32 });
+        l.members.push(Member { key, dir, a: e.nlink & !HARD_CLONE | if can_share && e.refcnt > 1 { HARD_CLONE } else { 0 }, alloc_blocks: ab, b: node });
         me.flags |= F_MEMBER;
         l.hard_logical.push((key, e.total));
         (n_reclaim, n_shared) = (0, e.alloc); // one name alone frees nothing
@@ -342,7 +344,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
             l.st.clone_files += 1;
             let key = (e.cloneid & !(HARD_KEY | PURE_KEY)) | PURE_KEY;
             if big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
-            l.members.push(Member { key, dir, a: e.refcnt, alloc_blocks: ab, b: 0 });
+            l.members.push(Member { key, dir, a: e.refcnt, alloc_blocks: ab, b: node });
             me.flags |= F_MEMBER;
             (n_reclaim, n_shared) = (0, e.alloc);
         } else if can_share {
@@ -509,7 +511,7 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
         let mut j = i;
         while j < members.len() && members[j].key == members[i].key { j += 1; }
         let kind = kind_of(members[i].key);
-        owners.push(Owner { key: members[i].key, first: i as u32, count: (j - i) as u32, expected: if kind == Kind::File { 1 } else { members[i].a }, kind, has_ext: false, solo: 0, hard_clone: kind == Kind::Hard && members[i].b != 0 });
+        owners.push(Owner { key: members[i].key, first: i as u32, count: (j - i) as u32, expected: match kind { Kind::File => 1, Kind::Hard => members[i].a & !HARD_CLONE, Kind::Pure => members[i].a }, kind, has_ext: false, solo: 0, hard_clone: kind == Kind::Hard && members[i].a & HARD_CLONE != 0 });
         i = j;
     }
     // 4. Physical runs, sorted by address. Two threads can map the same owner: remove the copies.
@@ -557,6 +559,11 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
     drop(runs);
     // 6. Give the bytes to the directories.
     let mut w = Walker::new(count);
+    // Share groups, for the partner list of `explain`: (first anchor, anchor count, flags, bytes).
+    // An anchor is the record of the file, or of its directory if the file has no record.
+    let anchor = |m: &Member, kind: Kind| { let n = if kind == Kind::File { m.a } else { m.b }; if n == NONE { m.dir } else { n } };
+    let mut anchors: Vec<u32> = Vec::new();
+    let mut groups: Vec<(u32, u32, u32, u64)> = Vec::new();
     for o in &owners {
         let ms = &members[o.first as usize..(o.first + o.count) as usize];
         let alloc = ms.iter().map(|m| m.alloc_blocks).max().unwrap_or(0) as u64 * BLOCK;
@@ -582,6 +589,10 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
             if o.kind == Kind::Hard { r.alloc += alloc; r.logical += logical; }
             if w.cnt[d as usize] >= o.expected { r.reclaim += certain; r.uncertain += bytes - certain; } else { r.shared_out += bytes; }
         }
+        if bytes > 0 && o.count > 1 {
+            groups.push((anchors.len() as u32, o.count, if o.count < o.expected { SHARE_MISSING } else { 0 }, bytes));
+            anchors.extend(ms.iter().map(|m| anchor(m, o.kind)));
+        }
     }
     let mut keys: Vec<(&Vec<u32>, &u64)> = sets.iter().collect();
     keys.sort_unstable();
@@ -598,6 +609,10 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
             let r = &mut raw[d as usize];
             if w.cnt[d as usize] >= needed { if soft { r.uncertain += bytes; } else { r.reclaim += bytes; } } else { r.shared_out += bytes; }
         }
+        let first = anchors.len();
+        for &o in set { let o = &owners[o as usize]; anchors.extend(members[o.first as usize..(o.first + o.count) as usize].iter().map(|m| anchor(m, o.kind))); }
+        let have = (anchors.len() - first) as u32;
+        groups.push((first as u32, have, if soft { SHARE_SOFT } else { 0 } | if have < needed { SHARE_MISSING } else { 0 }, bytes));
     }
     drop((sets, w, owners, members));
     // 7. Result order: breadth first, children together, largest reclaimable first.
@@ -615,10 +630,10 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
     }
     let name_of = |r: &Raw| -> &[u8] { let o = (r.name_off & (NAME_CHUNK as u32 - 1)) as usize; &names[(r.flags >> TID_SHIFT) as usize][(r.name_off >> NAME_BITS) as usize][o..o + r.name_len as usize] };
     let mut order: Vec<u32> = Vec::with_capacity(kids.len() + 1);
-    let mut newid: HashMap<u32, u32> = HashMap::new(); // only for the nodes that were not read
-    let unread_ids: HashSet<u32> = unread.iter().map(|u| u.0).collect();
+    let mut new_of = vec![NONE; count]; // record ID -> node ID in the result
+    new_of[0] = 0;
     order.push(0);
-    let mut out = ScanOut { nodes: Vec::with_capacity(kids.len() + 1), names: Vec::new(), unscanned: Vec::new(), stats: st };
+    let mut out = ScanOut { nodes: Vec::with_capacity(kids.len() + 1), names: Vec::new(), unscanned: Vec::new(), share: Vec::new(), stats: st };
     let mut parent_new: Vec<u32> = Vec::with_capacity(kids.len() + 1);
     parent_new.push(NONE);
     let mut head = 0;
@@ -632,7 +647,7 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
         });
         let first = order.len() as u32;
         for &c in ch.iter() {
-            if unread_ids.contains(&c) { newid.insert(c, order.len() as u32); }
+            new_of[c as usize] = order.len() as u32;
             order.push(c);
             parent_new.push(head as u32);
         }
@@ -646,8 +661,43 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
         });
         head += 1;
     }
-    if unread_ids.contains(&0) { newid.insert(0, 0); }
-    out.unscanned = unread.into_iter().filter_map(|(id, e)| newid.get(&id).map(|&n| Unread { id: n, errno: e })).collect();
+    out.unscanned = unread.into_iter().filter(|u| new_of[u.0 as usize] != NONE).map(|(id, e)| Unread { id: new_of[id as usize], errno: e }).collect();
     out.unscanned.sort_unstable();
+    // 8. Share groups with node IDs of the result. A record that the result does not show
+    //    stands for the nearest directory above it. Groups inside one node tell nothing: removed.
+    //    Groups with the same nodes become one group.
+    let mut packed: Vec<u32> = Vec::new();
+    let mut at: Vec<u32> = Vec::new();
+    let mut ids: Vec<u32> = Vec::new();
+    for &(first, n, flags, bytes) in &groups {
+        ids.clear();
+        for &a in &anchors[first as usize..(first + n) as usize] {
+            let mut a = a;
+            while new_of[a as usize] == NONE { a = raw[a as usize].parent; }
+            ids.push(new_of[a as usize]);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() < 2 { continue; }
+        at.push(packed.len() as u32);
+        packed.extend([ids.len() as u32, flags, bytes as u32, (bytes >> 32) as u32]);
+        packed.extend(&ids);
+    }
+    drop((anchors, groups));
+    let key = |p: u32| { let p = p as usize; (&packed[p + 4..p + 4 + packed[p] as usize], packed[p + 1]) };
+    at.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
+    let wide = |w: &[u32]| w[0] as u64 | (w[1] as u64) << 32; // the bytes of a group: low word, high word
+    let mut last: Option<usize> = None; // position in out.share of the group before
+    for &p in &at {
+        let (nodes, flags) = key(p);
+        let bytes = wide(&packed[p as usize + 2..]);
+        if let Some(q) = last.filter(|&q| out.share[q + 1] == flags && &out.share[q + 4..] == nodes) {
+            let sum = wide(&out.share[q + 2..]) + bytes;
+            (out.share[q + 2], out.share[q + 3]) = (sum as u32, (sum >> 32) as u32);
+            continue;
+        }
+        last = Some(out.share.len());
+        out.share.extend_from_slice(&packed[p as usize..p as usize + 4 + nodes.len()]);
+    }
     out
 }

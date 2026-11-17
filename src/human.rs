@@ -63,6 +63,11 @@ fn top(v: &Value, out: &mut String) {
     out.push_str(HEAD);
     for it in v["items"].as_array().into_iter().flatten() { row(out, it, s(it, "path")); }
     let _ = writeln!(out, "Shown: {} of {}", size(n(v, "shown")), size(n(v, "total")));
+    notes(v, out);
+}
+
+fn notes(v: &Value, out: &mut String) {
+    for x in v["notes"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { let _ = writeln!(out, "Note: {x}"); }
 }
 
 fn tree_rows(v: &Value, name: &str, depth: usize, out: &mut String) {
@@ -79,10 +84,6 @@ fn tree(v: &Value, out: &mut String) {
     let _ = writeln!(out, "Sorted by {}, scan is {} old", s(v, "by"), age(n(v, "scan_age_s")));
     out.push_str(HEAD);
     tree_rows(v, s(v, "path"), 0, out);
-}
-
-fn notes(v: &Value, out: &mut String) {
-    for x in v["notes"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { let _ = writeln!(out, "Note: {x}"); }
 }
 
 fn volume_lines(v: &Value, out: &mut String) {
@@ -112,7 +113,7 @@ fn scan(v: &Value, out: &mut String) {
     let top = v["top"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     if !top.is_empty() {
         out.push_str("Largest items:\n");
-        for it in top { let _ = writeln!(out, "{:>11}  {}", size(n(it, "reclaimable")), label(it, s(it, "name"))); }
+        for it in top { let _ = writeln!(out, "{:>11}  {}", size(n(it, "reclaimable")), label(it, s(it, "path"))); }
     }
     if v["cache"].is_object() {
         match v["cache"]["fresh_for_s"].as_u64() {
@@ -123,7 +124,29 @@ fn scan(v: &Value, out: &mut String) {
     }
 }
 
+fn shared_with(v: &Value, out: &mut String) {
+    let Some(p) = v["shared_with"].as_array() else { return };
+    out.push_str("Shares blocks with:\n");
+    for it in p { let _ = writeln!(out, "{:>11}  {}", size(n(it, "bytes")), s(it, "path")); }
+    if n(v, "shared_with_more") > 0 { let _ = writeln!(out, "{:>11}  and {} more", "", count(n(v, "shared_with_more"))); }
+}
+
+/// `explain PATH1 PATH2 ...`: the value of the set.
+fn explain_set(v: &Value, out: &mut String) {
+    let t = &v["together"];
+    let _ = writeln!(out, "Deleted together, these items free {}  (each one alone: {} in sum)", reclaim(t), size(n(v, "sum_of_items_alone")));
+    out.push_str(HEAD);
+    for it in v["items"].as_array().into_iter().flatten() {
+        if it["counted_in"].is_string() { let _ = writeln!(out, "{:>11}  {:>9}  {}  (inside {})", "", "", s(it, "path"), s(it, "counted_in")); }
+        else { row(out, it, s(it, "path")); }
+    }
+    shared_with(v, out);
+    let _ = writeln!(out, "Source          {}, scan is {} old", s(v, "source"), age(n(v, "scan_age_s")));
+    notes(v, out);
+}
+
 fn explain(v: &Value, out: &mut String) {
+    if v["together"].is_object() { return explain_set(v, out); }
     let _ = writeln!(out, "{}", label(v, s(v, "path")));
     let _ = writeln!(out, "Reclaimable     {}", reclaim(v));
     let _ = writeln!(out, "Allocated       {}", size(n(v, "allocated")));
@@ -138,6 +161,7 @@ fn explain(v: &Value, out: &mut String) {
     let src = s(v, "source");
     if src == "cache" { let _ = writeln!(out, "Source          cache, scan is {} old", age(n(v, "scan_age_s"))); }
     else if !src.is_empty() { let _ = writeln!(out, "Source          {src}"); }
+    shared_with(v, out);
     notes(v, out);
 }
 

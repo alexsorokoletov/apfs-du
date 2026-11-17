@@ -17,25 +17,27 @@ const MAP_MIN: u64 = 128 * 1024;
 /// A query scans again when the cache is older than this number of seconds.
 const MAX_AGE: u64 = 60;
 
-const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk. Read-only.
+const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk.
+It never changes or deletes your files. It writes only its own cache file.
 
 SIZES (bytes), for each file or directory:
   reclaimable      Bytes that become free if you delete the item. Use this number.
   reclaimable_max  Upper limit. Shown when the value is a range (see NOTES).
   allocated        Blocks the item refers to. Same as `du`. Clones are counted each time.
-  logical          Apparent size (what `ls -l` shows).
-  shared_outside   Bytes also used by clones or hard links outside the item.
-                   They stay in use after a delete.
+  logical          Apparent size (`ls -l`). A directory counts a hard-linked file one time.
+  shared_outside   Bytes also used by clones or hard links that are not below the item.
+                   They become free only when the partners are deleted too.
   APFS rules applied: clones, hard links, sparse, compressed and dataless (cloud) files.
 
 COMMANDS
-  scan [PATH]      Walk PATH and save a cache (12 MB for a full disk). Default PATH is the whole
-                   disk (/System/Volumes/Data; "/" means the same). Prints a summary.
+  scan DIR         Walk DIR and save a cache. Prints a summary. `scan /` is the whole
+                   disk: exact values, but minutes of work and a 12 MB cache.
   top [PATH]       The N largest items below PATH that do not overlap. Large directories
                    are split until no directory is larger than total/N.
-                   kind "rest" (path "dir/*") = small files and shared blocks of dir.
   tree [PATH]      Nested view of PATH, largest first.
-  explain PATH     All sizes for one path, with notes that tell why.
+  explain PATH...  All sizes for one path, the items it shares blocks with, and notes
+                   that tell why. Two or more paths: the bytes that the set frees when
+                   all of it is deleted ("together").
   diff [OLD NEW]   What changed between two cache files. With no arguments: the last
                    two scans of the same PATH.
   volume [PATH]    Container size, free space, snapshots, and the gap between the scan
@@ -45,6 +47,21 @@ OUTPUT
   JSON when an agent or a pipe reads the output. Text when a person runs the tool in
   a terminal. To force one: --json, --text, --format json|text, or APFS_DU_FORMAT.
   JSON has exact bytes. Text has rounded sizes in decimal units (1 MB = 1,000,000).
+  Fields:
+  kind         file, dir, or rest. rest (path "dir/*", or "*" for PATH) = the part of dir
+               that is not in its listed items: small files, and blocks that the items
+               of dir share with each other.
+  flags        clone, hard_link, sparse, compressed, dataless, unscanned, other_volume.
+  exact        false = the value is a range from reclaimable to reclaimable_max.
+  shared_with  explain: the items that use the same blocks, with the shared bytes.
+  live         explain FILE, read now: frees_now (bytes free at once; snapshots can hold
+               the others), links (hard-link names), clones (files with these blocks,
+               this file included; 1 = no clone).
+  other, omitted  tree: bytes of a directory that are not in the children shown, and
+               the number of children not shown.
+  scan_root, scan_age_s  The scan that gave the answer.
+  volume       snapshots: null = the count cannot be read. volume_used is read now;
+               reconcile.volume_used_at_scan was read when the scan ran.
 
 OPTIONS
   -n N             Item limit (top: 10, tree: 10 for each directory, diff: 10).
@@ -54,37 +71,38 @@ OPTIONS
   --min SIZE       tree: hide items smaller than SIZE (example: 100M).
   --cache FILE     Cache file to write or read. Default: ~/Library/Caches/apfs-du/.
                    APFS_DU_CACHE_DIR sets another directory.
-  --no-cache       scan: write nothing to disk.
-  --max-age AGE    top, tree, explain: scan again if the cache is older (default 60s).
-  --min-file SIZE  scan: files smaller than this are summed, not listed (default 1M).
-  --threads N      scan: worker threads (default 2; 4 is faster but loads the kernel).
-  --background     scan: low priority, on the efficiency cores.
-  --exact          scan: read the block addresses of all files that can share blocks
+  --no-cache       Read and write no cache: scan PATH now and answer from memory.
+  --max-age AGE    top, tree, explain: the oldest cache to use (default 60s).
+                   Examples: 30s, 5m, 1h. 0 = scan again each time. never = any age.
+  --min-file SIZE  Files smaller than this are summed, not listed (default 1M).
+  --threads N      Worker threads of a scan (default 2; 4 is faster, loads the kernel).
+  --background     Scan at low priority, on the efficiency cores.
+  --exact          Read the block addresses of all files that can share blocks
                    (default: only files of 128K and larger; smaller ones give a range).
+  An option that the command does not use is an error.
 
 NOTES
-  top, tree and explain read the cache of the last scan. Each result has scan_age_s.
-  If no scan covers PATH, they scan PATH first ("scanned" in the result). They do not
-  start a scan of a full volume: run scan for that.
-  If the cache is older than 60 seconds, they scan PATH again first ("rescanned" in
-  the result). Change the limit with --max-age (30s, 5m, 0 = always, never).
-  A scan of a full volume is not started again: the result has "stale" with the age.
+  top, tree and explain read the cache of the last scan that covers PATH.
+  If no scan covers PATH, they scan PATH first ("scanned" in the result).
+  If the cache is older than --max-age, they scan again first ("rescanned").
+  They never start a scan of a full volume: an old one gives "stale" with the age.
   "partial": true means some paths were not read (see "unscanned"). Give the terminal
   Full Disk Access to read them.
-  Exact values need a scan of the full volume (the default PATH). A scan of a
-  directory cannot see partners of clones outside it, so it can give a range.
-  Snapshots hold blocks of deleted files until the snapshot is deleted. `explain FILE`
-  shows frees_now: the bytes that become free at once.
-  This tool never deletes or changes files.
+  A scan of a directory cannot see partners of clones outside it, so it can give a
+  range. Exact values need a scan of the full volume.
+  Files below --min-file have no record: explain reads such a file live, without
+  its partners. The value of its directory includes it.
+  Snapshots hold blocks of deleted files until the snapshot is deleted.
 
 EXAMPLE
-  apfs-du scan ~ && apfs-du top ~ -n 15 && apfs-du explain ~/Library/Caches
+  apfs-du top ~/Library -n 15 && apfs-du explain ~/Library/Caches
+  apfs-du explain build-a build-b     (what do the two free together?)
 
 Exit codes: 0 success, 1 error, 2 usage error, 3 partial scan (results are valid, not complete).
 "#;
 
 #[derive(Clone)]
-struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64, max_age: Option<u64>, max_age_set: bool }
+struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64, max_age: Option<u64>, max_age_set: bool, given: Vec<String> }
 
 /// True = text for a person. False = JSON.
 static TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -140,10 +158,11 @@ fn parse_age(s: &str) -> Option<Option<u64>> {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN, max_age: Some(MAX_AGE), max_age_set: false };
+    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN, max_age: Some(MAX_AGE), max_age_set: false, given: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
+        if x.starts_with('-') && x.len() > 1 { a.given.push(x.clone()); }
         match x.as_str() {
             "-h" | "--help" | "help" => { print!("{HELP}"); std::process::exit(0) }
             "-V" | "--version" => { println!("apfs-du {}", env!("APFS_DU_VERSION")); std::process::exit(0) }
@@ -167,8 +186,28 @@ fn parse_args() -> Args {
             _ => a.pos.push(x),
         }
     }
+    // An option that the command does not use is an error: a silent "no effect" misleads.
+    const SCAN: [&str; 7] = ["--cache", "--no-cache", "--min-file", "--threads", "--background", "--exact", "--map-min"];
+    let own: &[&str] = match a.cmd.as_str() {
+        "top" => &["-n", "--by", "--files", "--max-age"],
+        "tree" => &["-n", "--by", "--depth", "--min", "--max-age"],
+        "explain" => &["--max-age"],
+        "diff" => &["-n", "--by", "--cache"],
+        "volume" => &["--cache"],
+        _ => &[],
+    };
+    let scans = matches!(a.cmd.as_str(), "scan" | "top" | "tree" | "explain");
+    for g in &a.given {
+        let g = g.as_str();
+        if matches!(g, "--json" | "--text" | "--format") || own.contains(&g) || (scans && SCAN.contains(&g)) { continue; }
+        if !a.cmd.is_empty() { usage(&format!("option {g} does not apply to {}", a.cmd)); }
+    }
     a
 }
+
+fn is_dir(p: &[u8]) -> bool { Path::new(std::ffi::OsStr::from_bytes(p)).is_dir() }
+fn is_volume_root(p: &[u8]) -> bool { sys::volume_info(p).is_none_or(|v| v.mount.as_bytes() == p) }
+fn show(p: &[u8]) -> std::borrow::Cow<'_, str> { String::from_utf8_lossy(p) }
 
 /// Absolute path with symlinks resolved. "/" becomes the Data volume.
 fn canon(p: &str) -> Vec<u8> {
@@ -240,7 +279,7 @@ struct Scanned { out: scan::ScanOut, hdr: tree::Header, root: Vec<u8>, vol: sys:
 
 impl Scanned {
     fn tree(&self) -> Tree<'_> {
-        Tree { hdr: self.hdr, nodes: &self.out.nodes, unscanned: &self.out.unscanned, names: &self.out.names, root: &self.root, mount: self.vol.mount.as_bytes() }
+        Tree { hdr: self.hdr, nodes: &self.out.nodes, unscanned: &self.out.unscanned, share: &self.out.share, names: &self.out.names, root: &self.root, mount: self.vol.mount.as_bytes() }
     }
 }
 
@@ -262,6 +301,7 @@ fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>) -> Scanned {
     hdr.node_count = out.nodes.len() as u32;
     hdr.names_len = out.names.len() as u64;
     hdr.unscanned_count = out.unscanned.len() as u32;
+    hdr.share_words = out.share.len() as u32;
     hdr.root_len = root.len() as u32;
     hdr.mount_len = vol.mount.len() as u32;
     hdr.threads = threads as u32;
@@ -287,8 +327,10 @@ fn save(t: &Tree, path: &Path) -> u64 {
 }
 
 fn cmd_scan(a: &Args) -> i32 {
-    let root = canon(a.pos.first().map(|s| s.as_str()).unwrap_or(DATA));
-    if !Path::new(std::ffi::OsStr::from_bytes(&root)).is_dir() { fail(&format!("{} is not a directory", String::from_utf8_lossy(&root))); }
+    // No default path: a scan of the full disk takes minutes and loads the machine.
+    let [dir] = &a.pos[..] else { usage("scan needs one DIR. Example: apfs-du scan ~/Library. The full disk (minutes, loads the machine): apfs-du scan /") };
+    let root = canon(dir);
+    if !is_dir(&root) { fail(&format!("{} is not a directory. scan needs a directory. For one file: apfs-du explain FILE", show(&root))); }
     let s = run_scan(root, a, None);
     let (t, st) = (s.tree(), &s.out.stats);
     let mut cache_json = "null".to_string();
@@ -303,7 +345,7 @@ fn cmd_scan(a: &Args) -> i32 {
     let secs = s.elapsed.as_secs_f64().max(1e-9);
     let top: Vec<String> = t.children(0).take(10).map(|c| {
         let n = &t.nodes[c as usize];
-        format!("{{\"name\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
+        format!("{{\"path\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
     }).collect();
     let partial = !s.out.unscanned.is_empty();
     emit(&format!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{},\"entries_per_sec\":{},\"backoffs\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
@@ -326,29 +368,53 @@ fn run_query(a: &Args, t: &Tree, i: u32, path: Option<&[u8]>, source: &str) -> S
     }
 }
 
-fn cmd_query(a: &Args) -> i32 {
-    let path = a.pos.first().map(|s| canon(s));
-    if a.cmd == "explain" && path.is_none() { usage("explain needs a PATH"); }
+/// A scan for a query: a mapped cache file, or a scan made now and held in memory.
+enum Loaded { Map(Mapped), Mem(Box<Scanned>) }
+
+impl Loaded {
+    fn tree(&self) -> Tree<'_> { match self { Loaded::Map(m) => m.tree().unwrap_or_else(|e| fail(&e)), Loaded::Mem(s) => s.tree() } }
+}
+
+/// The directory that holds all the paths.
+fn common_dir(paths: &[Vec<u8>]) -> Vec<u8> {
+    let mut c: Vec<&[u8]> = paths[0].split(|&b| b == b'/').collect();
+    for p in &paths[1..] {
+        let same = c.iter().zip(p.split(|&b| b == b'/')).take_while(|(a, b)| **a == *b).count();
+        c.truncate(same);
+    }
+    let j = c.join(&b'/');
+    if j.is_empty() { b"/".to_vec() } else { j }
+}
+
+/// Finds or makes the scan that answers for `path`. Returns the scan, a note for the result
+/// ("scanned", "rescanned" or "stale"), and the source name.
+/// `auto`: scan the path if no cache covers it.
+fn load(a: &Args, path: Option<&[u8]>, auto: bool) -> (Loaded, String, &'static str) {
+    let no_volume = |p: &[u8]| -> ! { fail(&format!("{} is a full volume. A query does not start a scan of a full volume. Run: apfs-du scan {}", show(p), show(p))) };
+    if a.no_cache {
+        let p = path.unwrap_or_else(|| usage("--no-cache needs a PATH to scan"));
+        if !is_dir(p) { fail(&format!("{} is a file. Use explain for one file.", show(p))); }
+        if is_volume_root(p) { no_volume(p); }
+        let s = run_scan(p.to_vec(), a, None);
+        let note = format!("\"scanned\":{{\"reason\":\"--no-cache: no cache was read or written\",\"scan_ms\":{}}},", s.elapsed.as_millis());
+        return (Loaded::Mem(Box::new(s)), note, "live");
+    }
     let mut note = String::new();
     let cpath = match &a.cache {
         Some(c) => c.clone(),
-        None => find_cache(path.as_deref()).unwrap_or_else(|e| match &path {
+        None => find_cache(path).unwrap_or_else(|e| match path {
             // No scan covers the path: scan it now. Not a full volume: that scan is long and
             // loads the machine, so the caller must ask for it.
-            Some(p) if Path::new(std::ffi::OsStr::from_bytes(p)).is_dir() && sys::volume_info(p).is_some_and(|v| v.mount.as_bytes() != &p[..]) => {
-                let s = run_scan(p.clone(), a, None);
+            Some(p) if is_dir(p) && is_volume_root(p) => no_volume(p),
+            Some(p) if is_dir(p) && auto => {
+                let s = run_scan(p.to_vec(), a, None);
                 let c = default_cache(&s.root);
                 secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e));
                 save(&s.tree(), &c);
                 note = format!("\"scanned\":{{\"reason\":\"no scan of this path was in the cache\",\"scan_ms\":{}}},", s.elapsed.as_millis());
                 c
             }
-            Some(p) if a.cmd == "explain" && !Path::new(std::ffi::OsStr::from_bytes(p)).is_dir() => {
-                // One file needs no scan.
-                let l = query::live(p).unwrap_or_else(|e| fail(&e));
-                emit(&query::explain_live(p, &l, -1).unwrap_or_else(|e| fail(&e)));
-                std::process::exit(0)
-            }
+            Some(p) if !auto => fail(&format!("no scan covers all the paths. Run: apfs-du scan {}", show(p))),
             _ => fail(&e),
         }),
     };
@@ -358,8 +424,11 @@ fn cmd_query(a: &Args) -> i32 {
     let old = { let t = m.tree().unwrap_or_else(|e| fail(&e)); (query::age(&t), t.root.to_vec(), t.hdr) };
     if let Some(max) = a.max_age.filter(|&max| old.0 > max && (a.cache.is_none() || a.max_age_set)) {
         if old.2.flags & tree::HEADER_VOLUME_ROOT != 0 {
-            note = format!("\"stale\":{{\"age_s\":{},\"max_age_s\":{max},\"hint\":\"This is a scan of a full volume. It is not started again automatically. Run: apfs-du scan\"}},", old.0);
-        } else if Path::new(std::ffi::OsStr::from_bytes(&old.1)).is_dir() {
+            // The hint names a path. A bare "scan" must never read as "scan the full disk".
+            let dir = match path { Some(p) if p != &old.1[..] && is_dir(p) => show(p).into_owned(), _ => "DIR".into() };
+            let hint = format!("This is a scan of a full volume. A query does not start it again. For new values of one directory: apfs-du scan {dir}  For the full volume (minutes, loads the machine): apfs-du scan {}", show(&old.1));
+            note = format!("\"stale\":{{\"age_s\":{},\"max_age_s\":{max},\"hint\":{}}},", old.0, esc(&hint));
+        } else if is_dir(&old.1) {
             let again = Args { min_file: old.2.min_file, exact: old.2.flags & tree::HEADER_EXACT != 0, ..a.clone() };
             let s = run_scan(old.1, &again, None);
             drop(m);
@@ -368,24 +437,69 @@ fn cmd_query(a: &Args) -> i32 {
             note = format!("\"rescanned\":{{\"old_age_s\":{},\"max_age_s\":{max},\"scan_ms\":{}}},", old.0, s.elapsed.as_millis());
         }
     }
-    let t = m.tree().unwrap_or_else(|e| fail(&e));
-    let node = match &path { None => Some(0), Some(p) => t.find(p) };
-    let out = match (node, path.as_deref()) {
-        (Some(i), p) => run_query(a, &t, i, p, "cache"),
-        // Not in the cache: a small directory (folded into its parent), a small file, or a new item.
-        (None, Some(p)) => {
+    (Loaded::Map(m), note, "cache")
+}
+
+/// Sizes of a path that has no record in the scan: a small directory or a small file.
+fn loose(a: &Args, p: &[u8], snapshots: i32) -> query::Part {
+    let l = query::live(p).unwrap_or_else(|e| fail(&e));
+    if l.is_dir {
+        let s = run_scan(p.to_vec(), a, Some(snapshots));
+        let r = &s.out.nodes[0];
+        query::Part::Loose { kind: "dir", reclaim: r.reclaim, max: r.reclaim + r.uncertain, alloc: r.alloc, logical: r.logical }
+    } else {
+        let (reclaim, max, _) = query::live_sizes(&l);
+        query::Part::Loose { kind: "file", reclaim, max, alloc: l.alloc, logical: l.total }
+    }
+}
+
+fn cmd_query(a: &Args) -> i32 {
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    for p in a.pos.iter().map(|s| canon(s)) { if !paths.contains(&p) { paths.push(p); } }
+    if a.cmd == "explain" && paths.is_empty() { usage("explain needs a PATH"); }
+    if a.cmd != "explain" && paths.len() > 1 { usage(&format!("{} takes one PATH", a.cmd)); }
+    let many = paths.len() > 1;
+    let path: Option<Vec<u8>> = if many { Some(common_dir(&paths)) } else { paths.first().cloned() };
+    // One file needs no scan, if no cache has it.
+    if let Some(p) = path.as_deref().filter(|p| a.cmd == "explain" && !many && !is_dir(p)) {
+        if a.no_cache || (a.cache.is_none() && find_cache(Some(p)).is_err()) {
             let l = query::live(p).unwrap_or_else(|e| fail(&e));
-            if l.is_dir {
-                // A directory this small is quick to read now. Sharing with files outside it is not known.
-                let s = run_scan(p.to_vec(), a, Some(t.hdr.snapshots));
-                run_query(a, &s.tree(), 0, None, "live")
-            } else if a.cmd == "explain" {
-                query::explain_live(p, &l, t.hdr.snapshots).unwrap_or_else(|e| fail(&e))
-            } else {
-                fail(&format!("{} is a file. Use explain for one file.", String::from_utf8_lossy(p)))
-            }
+            emit(&query::explain_live(p, &l, -1).unwrap_or_else(|e| fail(&e)));
+            return 0;
         }
-        (None, None) => unreachable!(),
+    }
+    let (loaded, note, source) = load(a, path.as_deref(), !many);
+    let t = loaded.tree();
+    let out = if many {
+        let found: Vec<Option<u32>> = paths.iter().map(|p| t.find(p)).collect();
+        let parts: Vec<query::Part> = paths.iter().enumerate().map(|(k, p)| {
+            // A path below another path of the set is counted in that path.
+            let above = paths.iter().position(|q| q.len() < p.len() && p.starts_with(q) && p[q.len()] == b'/');
+            match (above, found[k]) {
+                (Some(q), _) => query::Part::Inside(q),
+                (None, Some(i)) => query::Part::Node(i),
+                (None, None) => loose(a, p, t.hdr.snapshots),
+            }
+        }).collect();
+        query::explain_set(&t, &paths, &parts, source)
+    } else {
+        match (path.as_deref().map_or(Some(0), |p| t.find(p)), path.as_deref()) {
+            (Some(i), p) => run_query(a, &t, i, p, source),
+            // Not in the scan: a small directory (folded into its parent), a small file, or a new item.
+            (None, Some(p)) => {
+                let l = query::live(p).unwrap_or_else(|e| fail(&e));
+                if l.is_dir {
+                    // A directory this small is quick to read now. Sharing with files outside it is not known.
+                    let s = run_scan(p.to_vec(), a, Some(t.hdr.snapshots));
+                    run_query(a, &s.tree(), 0, None, "live")
+                } else if a.cmd == "explain" {
+                    query::explain_live(p, &l, t.hdr.snapshots).unwrap_or_else(|e| fail(&e))
+                } else {
+                    fail(&format!("{} is a file. Use explain for one file.", show(p)))
+                }
+            }
+            (None, None) => unreachable!(),
+        }
     };
     // The note goes after "schema", before the result.
     const HEAD: &str = "{\"schema\":1,";

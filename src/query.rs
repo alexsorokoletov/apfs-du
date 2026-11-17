@@ -140,8 +140,15 @@ pub fn top(t: &Tree, base: u32, n: usize, m: Metric, files_only: bool) -> String
     keyed.sort_by(|a, b| b.1.val.cmp(&a.1.val).then_with(|| a.0.cmp(&b.0)).then(a.1.rest.cmp(&b.1.rest)));
     let shown: u64 = keyed.iter().take(n).map(|x| x.1.val).sum();
     let rows: Vec<String> = keyed.iter().take(n).map(|x| item_json(t, &x.1, base)).collect();
-    format!("{{\"schema\":1,\"command\":\"top\",\"base\":{},\"by\":\"{}\",\"scan_age_s\":{},\"total\":{},\"shown\":{},\"items\":[\n{}\n]}}",
-        esc(&t.abs_path(base)), m.name(), age(t), total, shown, rows.join(",\n"))
+    let mut notes: Vec<&str> = Vec::new();
+    if files_only { notes.push("Only files with a record of their own are rows (default: 1 MB and larger, see --min-file). With --by reclaimable, a file that frees nothing alone (clone, hard link) is not a row: use --by allocated."); }
+    let shared_kids = |d: u32| t.children(d).any(|c| t.nodes[c as usize].shared_out > 0);
+    if keyed.iter().take(n).any(|x| x.1.shared_out > 0) { notes.push("shared_outside bytes become free only together with the partners. Partners: apfs-du explain PATH. Value of a set: apfs-du explain PATH1 PATH2 ..."); }
+    if keyed.iter().take(n).any(|x| x.1.rest && shared_kids(x.1.node)) { notes.push("kind rest holds blocks that items of the directory share with each other: they become free when all those items are deleted."); }
+    if shown > total { notes.push("shown is larger than total: each row counts a hard-linked file in full, the total counts it one time."); }
+    format!("{{\"schema\":1,\"command\":\"top\",\"base\":{},\"by\":\"{}\",\"scan_root\":{},\"scan_age_s\":{},\"total\":{},\"shown\":{},\"items\":[\n{}\n]{}}}",
+        esc(&t.abs_path(base)), m.name(), esc(&String::from_utf8_lossy(t.root)), age(t), total, shown, rows.join(",\n"),
+        if notes.is_empty() { String::new() } else { format!(",\"notes\":[{}]", notes.iter().map(|x| esc(x)).collect::<Vec<_>>().join(",")) })
 }
 
 // ---------- tree ----------
@@ -171,13 +178,13 @@ fn tree_node(t: &Tree, i: u32, depth: u32, n: usize, min: u64, m: Metric, top: b
 pub fn tree(t: &Tree, base: u32, depth: u32, n: usize, min: u64, m: Metric) -> String {
     let mut body = String::new();
     tree_node(t, base, depth, n, min, m, true, &mut body);
-    format!("{{\"schema\":1,\"command\":\"tree\",\"path\":{},\"by\":\"{}\",\"scan_age_s\":{},{}", esc(&t.abs_path(base)), m.name(), age(t), &body[1..])
+    format!("{{\"schema\":1,\"command\":\"tree\",\"path\":{},\"by\":\"{}\",\"scan_root\":{},\"scan_age_s\":{},{}", esc(&t.abs_path(base)), m.name(), esc(&String::from_utf8_lossy(t.root)), age(t), &body[1..])
 }
 
 // ---------- explain ----------
 
 /// Data of one file from a live read.
-pub struct Live { pub alloc: u64, pub total: u64, pub private: u64, pub nlink: u32, pub refcnt: u32, pub ext: u64, pub flags: u16, pub is_dir: bool }
+pub struct Live { pub alloc: u64, pub total: u64, pub private: u64, pub nlink: u32, pub refcnt: u32, pub flags: u16, pub is_dir: bool }
 
 pub fn live(path: &[u8]) -> Result<Live, String> {
     let mut buf = vec![0u8; 4096];
@@ -189,51 +196,173 @@ pub fn live(path: &[u8]) -> Result<Live, String> {
     if e.flags & sys::UF_COMPRESSED != 0 { f |= F_COMPRESSED; }
     if e.flags & sys::SF_DATALESS != 0 { f |= F_DATALESS; }
     if e.ext & sys::EF_IS_SPARSE != 0 { f |= F_SPARSE; }
-    Ok(Live { alloc: e.alloc, total: e.total, private: e.private.min(e.alloc), nlink: e.nlink, refcnt: e.refcnt.max(1), ext: e.ext, flags: f, is_dir: e.typ == sys::VDIR })
+    Ok(Live { alloc: e.alloc, total: e.total, private: e.private.min(e.alloc), nlink: e.nlink, refcnt: e.refcnt.max(1), flags: f, is_dir: e.typ == sys::VDIR })
 }
 
 fn live_json(l: &Live) -> String {
-    format!(",\"live\":{{\"frees_now\":{},\"links\":{},\"clones\":{},\"ext_flags\":{}}}", l.private, l.nlink, l.refcnt, l.ext)
+    format!(",\"live\":{{\"frees_now\":{},\"links\":{},\"clones\":{}}}", l.private, l.nlink, l.refcnt)
 }
 
-fn notes(reclaim: u64, uncertain: u64, shared_out: u64, flags: u16, snapshots: i32, whole: bool, frees_now: Option<u64>) -> String {
+/// What a note needs to know about one item.
+struct About { reclaim: u64, uncertain: u64, shared_out: u64, alloc: u64, logical: u64, flags: u16, links: u32, snapshots: i32, whole: bool, frees_now: Option<u64> }
+
+fn notes(a: &About, more: Vec<String>) -> String {
     let mut v: Vec<String> = Vec::new();
-    if shared_out > 0 { v.push(format!("{shared_out} bytes are also used by clones or hard links outside this path. They stay in use after a delete.")); }
-    if uncertain > 0 {
-        let why = if whole { "Small files that can share blocks were not mapped. Run scan with --exact for an exact value." } else { "Some files can share blocks with files outside the scanned directory. Scan the full volume for an exact value." };
-        v.push(format!("The delete frees between {reclaim} and {} bytes. {why}", reclaim + uncertain));
+    if a.flags & F_HARDLINK != 0 && a.links > 1 { v.push(format!("This is one name of a file with {} hard links. The blocks become free when all the names are deleted.", a.links)); }
+    if a.shared_out > 0 { v.push(format!("{} bytes are also used by clones or hard links that are not below this path (a file in the same directory is such a case). They stay in use until those are deleted too.", a.shared_out)); }
+    if a.uncertain > 0 {
+        let why = if a.whole { "Small files that can share blocks were not mapped. Run scan with --exact for an exact value." } else { "Some files can share blocks with files outside the scanned directory. Scan the full volume for an exact value." };
+        v.push(format!("The delete frees between {} and {} bytes. {why}", a.reclaim, a.reclaim + a.uncertain));
     }
-    if flags & F_UNREADABLE != 0 { v.push("This path was not read. Its sizes are not complete.".into()); }
-    if flags & F_OTHER_VOLUME != 0 { v.push("This is a mount point of a different volume. It was not scanned.".into()); }
-    if flags & F_DATALESS != 0 { v.push("Dataless (cloud) item. The data is not on this disk.".into()); }
-    match frees_now {
-        Some(now) if snapshots > 0 && now < reclaim => v.push(format!("Only {now} bytes become free at once. Snapshots hold the other blocks until the snapshots are deleted.")),
-        None if snapshots > 0 => v.push(format!("The volume has {snapshots} snapshot(s). Blocks that a snapshot holds become free only when the snapshot is deleted.")),
+    if a.flags & F_SPARSE != 0 { v.push(format!("Sparse file: the apparent size is {} bytes, but only {} bytes are on the disk.", a.logical, a.alloc)); }
+    if a.flags & F_COMPRESSED != 0 { v.push(format!("Compressed file: {} bytes of data use {} bytes on the disk.", a.logical, a.alloc)); }
+    if a.flags & F_UNREADABLE != 0 { v.push("This path was not read. Its sizes are not complete.".into()); }
+    if a.flags & F_OTHER_VOLUME != 0 { v.push("This is a mount point of a different volume. It was not scanned.".into()); }
+    if a.flags & F_DATALESS != 0 { v.push("Dataless (cloud) item. The data is not on this disk.".into()); }
+    match a.frees_now {
+        Some(now) if a.snapshots > 0 && now < a.reclaim => v.push(format!("Only {now} bytes become free at once. Snapshots hold the other blocks until the snapshots are deleted.")),
+        None if a.snapshots > 0 => v.push(format!("The volume has {} snapshot(s). Blocks that a snapshot holds become free only when the snapshot is deleted.", a.snapshots)),
         _ => {}
     }
+    v.extend(more);
     format!("[{}]", v.iter().map(|x| esc(x)).collect::<Vec<_>>().join(","))
+}
+
+/// Sharing between a set of nodes and the rest of the scan.
+#[derive(Default)]
+pub struct Shares {
+    /// Bytes that become free only when all the nodes of the set are deleted together.
+    pub add: u64,
+    /// The same, but only possibly free (a scan of a part of a volume).
+    pub add_soft: u64,
+    /// Nodes outside the set that share blocks with it, and the shared bytes. Largest first.
+    pub partners: Vec<(u32, u64)>,
+    /// Some owners of shared blocks are not in the scan.
+    pub missing: bool,
+}
+
+/// `set`: nodes of which none is below another.
+pub fn shares(t: &Tree, set: &[u32]) -> Shares {
+    let mut s = Shares::default();
+    if set.contains(&0) { return s; }
+    // Index of the set node at or above node `i`.
+    let home = |mut i: u32| loop {
+        if let Some(k) = set.iter().position(|&x| x == i) { return Some(k); }
+        if i == 0 { return None; }
+        i = t.nodes[i as usize].parent;
+    };
+    let mut out: HashMap<u32, u64> = HashMap::new();
+    let mut outside: Vec<u32> = Vec::new();
+    for (flags, bytes, nodes) in t.groups() {
+        outside.clear();
+        let (mut first, mut many, mut inside) = (None, false, 0);
+        for &nd in nodes {
+            match home(nd) {
+                Some(k) => { inside += 1; if first.is_some_and(|f| f != k) { many = true; } first = first.or(Some(k)); }
+                None => outside.push(nd),
+            }
+        }
+        if inside == 0 { continue; }
+        if flags & SHARE_MISSING != 0 { s.missing = true; }
+        // All owners in one node of the set: the bytes are in the value of that node already.
+        if outside.is_empty() && many && flags & SHARE_MISSING == 0 { if flags & SHARE_SOFT != 0 { s.add_soft += bytes; } else { s.add += bytes; } }
+        for &o in &outside { *out.entry(o).or_insert(0) += bytes; }
+    }
+    s.partners = out.into_iter().collect();
+    s.partners.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    s
+}
+
+const PARTNERS: usize = 10;
+
+/// `,"shared_with":[...]` and the notes that go with it.
+fn partners_json(t: &Tree, s: &Shares, shared_out: u64, many: bool) -> (String, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut j = String::new();
+    if !s.partners.is_empty() {
+        let rows: Vec<String> = s.partners.iter().take(PARTNERS).map(|&(i, b)| format!("{{\"path\":{},\"bytes\":{b}}}", esc(&t.abs_path(i)))).collect();
+        j = format!(",\"shared_with\":[{}]", rows.join(","));
+        if s.partners.len() > PARTNERS { j += &format!(",\"shared_with_more\":{}", s.partners.len() - PARTNERS); }
+        notes.push(if many { "shared_with: items outside this set that use the same blocks. Add them to the set to free those bytes." } else { "shared_with: the items that use the same blocks. For the bytes that a set of items frees together: apfs-du explain PATH1 PATH2 ..." }.to_string());
+    }
+    if s.missing || (shared_out > 0 && s.partners.is_empty()) { notes.push("Some partners are not in this scan: they are outside the scanned directory, or they are small files that were not mapped.".into()); }
+    (j, notes)
 }
 
 pub fn explain_node(t: &Tree, i: u32, live: Option<&Live>, source: &str) -> String {
     let n = &t.nodes[i as usize];
     let whole = t.hdr.flags & HEADER_VOLUME_ROOT != 0;
-    format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"{}\",\"source\":\"{source}\",\"scan_age_s\":{},{}{}{},\"notes\":{}}}",
-        esc(&t.abs_path(i)), kind(n), age(t), full_sizes(n), flags_json(n.flags & !(F_DIR | F_FILE)), live.map(live_json).unwrap_or_default(),
-        notes(n.reclaim, n.uncertain, n.shared_out, n.flags, t.hdr.snapshots, whole, live.map(|l| l.private)))
+    let (pj, mut more) = partners_json(t, &shares(t, &[i]), n.shared_out, false);
+    if n.flags & F_DIR != 0 && n.child_count > 0 {
+        let r = rest_of(t, i, Metric::Reclaim);
+        if r.reclaim > 0 && t.children(i).any(|c| t.nodes[c as usize].shared_out > 0) {
+            more.push(format!("{} of the reclaimable bytes are not in one child item: blocks that items in this directory share with each other, and small files. tree shows them as other, top as kind rest.", r.reclaim));
+        }
+    }
+    let a = About { reclaim: n.reclaim, uncertain: n.uncertain, shared_out: n.shared_out, alloc: n.alloc, logical: n.logical, flags: n.flags, links: live.map_or(0, |l| l.nlink), snapshots: t.hdr.snapshots, whole, frees_now: live.map(|l| l.private) };
+    format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"{}\",\"source\":\"{source}\",\"scan_root\":{},\"scan_age_s\":{},{}{}{}{pj},\"notes\":{}}}",
+        esc(&t.abs_path(i)), kind(n), esc(&String::from_utf8_lossy(t.root)), age(t), full_sizes(n), flags_json(n.flags & !(F_DIR | F_FILE)), live.map(live_json).unwrap_or_default(), notes(&a, more))
+}
+
+/// Sizes of one file from a live read: (reclaimable, reclaimable_max, shared_outside).
+/// One file alone cannot show which other files share its blocks, so a file that can share
+/// blocks gets a range.
+pub fn live_sizes(l: &Live) -> (u64, u64, u64) {
+    if l.flags & F_HARDLINK != 0 { (0, 0, l.alloc) } else if l.flags & F_CLONE != 0 { (l.private, l.alloc, 0) } else { (l.alloc, l.alloc, 0) }
 }
 
 /// Explains one file that is not in the cache (smaller than the --min-file size, or new).
-/// One file alone cannot show which other files share its blocks, so a file that can share
-/// blocks gets a range.
 pub fn explain_live(path: &[u8], l: &Live, snapshots: i32) -> Result<String, String> {
     if l.is_dir { return Err("this directory is not in the scan; run scan again".into()); }
     let hard = l.flags & F_HARDLINK != 0;
     let share = l.flags & F_CLONE != 0;
-    let (reclaim, max, shared) = if hard { (0, 0, l.alloc) } else if share { (l.private, l.alloc, 0) } else { (l.alloc, l.alloc, 0) };
-    let mut notes_v = notes(reclaim, 0, shared, l.flags, snapshots, true, if share || hard { None } else { Some(l.private) });
-    if share && !hard { notes_v = format!("[{}{}", esc("This file can share blocks with other files. The file is not in the scan cache, so its partners are not known."), if notes_v.len() > 2 { format!(",{}", &notes_v[1..]) } else { "]".into() }); }
-    Ok(format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"file\",\"source\":\"live\",\"reclaimable\":{reclaim},\"reclaimable_max\":{max},\"allocated\":{},\"logical\":{},\"shared_outside\":{shared},\"files\":1,\"exact\":{}{}{},\"notes\":{notes_v}}}",
-        esc(&String::from_utf8_lossy(path)), l.alloc, l.total, reclaim == max, flags_json(l.flags), live_json(l)))
+    let (reclaim, max, shared) = live_sizes(l);
+    let mut more = Vec::new();
+    if share && !hard { more.push("This file can share blocks with other files. A scan has no record for one small file (see --min-file), so its partners are not known. The value of its directory includes it.".to_string()); }
+    let a = About { reclaim, uncertain: 0, shared_out: shared, alloc: l.alloc, logical: l.total, flags: l.flags, links: l.nlink, snapshots, whole: true, frees_now: if share || hard { None } else { Some(l.private) } };
+    Ok(format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"file\",\"source\":\"live\",\"reclaimable\":{reclaim},\"reclaimable_max\":{max},\"allocated\":{},\"logical\":{},\"shared_outside\":{shared},\"files\":1,\"exact\":{}{}{},\"notes\":{}}}",
+        esc(&String::from_utf8_lossy(path)), l.alloc, l.total, reclaim == max, flags_json(l.flags), live_json(l), notes(&a, more)))
+}
+
+/// One path of `explain PATH1 PATH2 ...`.
+pub enum Part {
+    /// A node of the scan.
+    Node(u32),
+    /// Below another path of the set (index into the list).
+    Inside(usize),
+    /// Not a record in the scan (a small file or a small directory): sizes from a live read.
+    Loose { kind: &'static str, reclaim: u64, max: u64, alloc: u64, logical: u64 },
+}
+
+/// The bytes that a set of paths frees when all of them are deleted.
+pub fn explain_set(t: &Tree, paths: &[Vec<u8>], parts: &[Part], source: &str) -> String {
+    let set: Vec<u32> = parts.iter().filter_map(|p| if let Part::Node(i) = p { Some(*i) } else { None }).collect();
+    let sh = shares(t, &set);
+    let (mut lo, mut hi, mut alloc, mut logical, mut loose) = (0u64, 0u64, 0u64, 0u64, false);
+    let mut rows = Vec::new();
+    for (p, part) in paths.iter().zip(parts) {
+        let path = esc(&String::from_utf8_lossy(p));
+        rows.push(match part {
+            Part::Node(i) => {
+                let n = &t.nodes[*i as usize];
+                lo += n.reclaim; hi += n.reclaim + n.uncertain; alloc += n.alloc; logical += n.logical;
+                format!("{{\"path\":{path},\"kind\":\"{}\",{}{}}}", kind(n), node_sizes(n), flags_json(n.flags & !(F_DIR | F_FILE)))
+            }
+            Part::Inside(k) => format!("{{\"path\":{path},\"counted_in\":{}}}", esc(&String::from_utf8_lossy(&paths[*k]))),
+            Part::Loose { kind, reclaim, max, alloc: a, logical: l } => {
+                lo += reclaim; hi += max; alloc += a; logical += l; loose = true;
+                format!("{{\"path\":{path},\"kind\":\"{kind}\",{},\"in_scan\":false}}", sizes(*reclaim, *a, *l, max - reclaim, 0))
+            }
+        });
+    }
+    let alone = lo;
+    lo += sh.add; hi += sh.add + sh.add_soft;
+    let (pj, mut notes) = partners_json(t, &sh, 0, true);
+    if sh.add > 0 { notes.insert(0, format!("{} bytes become free only because these items are deleted together: they share those blocks with each other.", sh.add)); }
+    if loose { notes.push("in_scan false: the scan has no record for this small item. It is counted with its own value, and its shared blocks are not known.".into()); }
+    if t.hdr.snapshots > 0 { notes.push(format!("The volume has {} snapshot(s). Blocks that a snapshot holds become free only when the snapshot is deleted.", t.hdr.snapshots)); }
+    format!("{{\"schema\":1,\"command\":\"explain\",\"source\":\"{source}\",\"scan_root\":{},\"scan_age_s\":{},\"together\":{{\"reclaimable\":{lo},\"reclaimable_max\":{hi},\"allocated\":{alloc},\"logical\":{logical},\"exact\":{}}},\"sum_of_items_alone\":{alone},\"items\":[\n{}\n]{pj},\"notes\":[{}]}}",
+        esc(&String::from_utf8_lossy(t.root)), age(t), lo == hi, rows.join(",\n"), notes.iter().map(|x| esc(x)).collect::<Vec<_>>().join(","))
 }
 
 // ---------- diff ----------
@@ -319,7 +448,8 @@ pub fn volume_json(t: Option<&Tree>, live: &sys::VolInfo, snapshots: Option<i32>
             let used = t.hdr.vol_used;
             let gap: i64 = if used < lo { used as i64 - lo as i64 } else if used > hi { (used - hi) as i64 } else { 0 };
             let pct = if used > 0 { gap as f64 * 100.0 / used as f64 } else { 0.0 };
-            s += &format!(",\"reconcile\":{{\"volume_used_at_scan\":{used},\"scanned_min\":{lo},\"scanned_max\":{hi},\"gap\":{gap},\"gap_pct\":{pct:.2},\"unscanned\":{},\"gap_causes\":\"snapshots, purgeable data, file system metadata, unscanned paths\"}}", t.unscanned.len());
+            s += &format!(",\"reconcile\":{{\"volume_used_at_scan\":{used},\"scanned_min\":{lo},\"scanned_max\":{hi},\"gap\":{gap},\"gap_pct\":{pct:.2},\"unscanned\":{},\"gap_causes\":\"{}\"}}", t.unscanned.len(),
+                if gap < 0 { "the scan counted more than the volume uses: files changed during the scan, or small clone files that were not mapped (scan with --exact)" } else { "snapshots, purgeable data, file system metadata, unscanned paths" });
         } else {
             s += ",\"reconcile\":null";
         }

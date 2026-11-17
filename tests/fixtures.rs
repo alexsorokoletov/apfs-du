@@ -232,7 +232,7 @@ fn help_is_present_and_small() {
     for w in ["scan", "top", "tree", "explain", "diff", "volume", "reclaimable", "Exit codes"] {
         assert!(text.contains(w), "help has no '{w}'");
     }
-    assert!(text.len() < 6000, "help must stay small for agents: {}", text.len());
+    assert!(text.len() < 7000, "help must stay small for agents: {}", text.len());
 }
 
 #[test]
@@ -418,6 +418,11 @@ fn an_old_scan_of_a_full_volume_gives_a_warning_and_no_new_scan() {
     let (_, v) = run(&["top", VOL, "--cache", VCACHE, "--max-age", "0"]);
     assert!(v["rescanned"].is_null() && v["stale"]["age_s"].as_u64().unwrap() >= 1, "{v}");
     assert_eq!(v["command"], "top");
+    // The hint names the path of each scan. A bare "apfs-du scan" reads as "scan the full disk".
+    let hint = v["stale"]["hint"].as_str().unwrap();
+    assert!(hint.contains(&format!("apfs-du scan {VOL}")) && !hint.trim_end().ends_with("scan"), "{hint}");
+    let (_, v) = run(&["top", ROOT, "--cache", VCACHE, "--max-age", "0"]);
+    assert!(v["stale"]["hint"].as_str().unwrap().contains(&format!("apfs-du scan {ROOT} ")), "{v}");
 }
 
 #[test]
@@ -463,4 +468,147 @@ fn a_cache_of_another_volume_does_not_answer_for_a_volume_mounted_below_it() {
     let v = q(&["top", ROOT]);
     assert!(v["scanned"].is_object(), "answered from the cache of the other volume: {v}");
     assert!(n(&v, "total") > 100 << 20, "{v}");
+}
+
+fn strs(v: &Value) -> String { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" | ")).unwrap_or_default() }
+
+#[test]
+fn scan_needs_a_directory_and_never_defaults_to_the_full_disk() {
+    let (code, v) = run(&["scan"]);
+    assert!(code == 2 && v["error"].as_str().unwrap().contains("DIR"), "{v}");
+    scan();
+    let (code, v) = run(&["scan", &format!("{ROOT}/plain/big.bin"), "--no-cache"]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("apfs-du explain"), "{v}");
+}
+
+#[test]
+fn an_option_that_the_command_does_not_use_is_an_error() {
+    scan();
+    for args in [vec!["explain", ROOT, "--files"], vec!["top", ROOT, "--depth", "2"], vec!["tree", ROOT, "--files"], vec!["volume", "--no-cache"], vec!["scan", ROOT, "-n", "3"]] {
+        let (code, v) = run(&[&args[..], &["--cache", CACHE]].concat());
+        assert!(code == 2 && v["error"].as_str().unwrap().contains("does not apply"), "{args:?}: {v}");
+    }
+}
+
+#[test]
+fn explain_gives_notes_where_the_numbers_surprise() {
+    let v = explain("sparse/s.bin");
+    assert!(strs(&v["notes"]).contains("Sparse file"), "{v}");
+    assert!(v["live"].get("ext_flags").is_none(), "{v}");
+    // Two directories, each 0 or small alone; the parent holds the shared 8 MB.
+    let v = explain("xclone");
+    assert!(strs(&v["notes"]).contains("share with each other"), "{v}");
+    let v = explain("hardlinks/sub/h4.bin");
+    assert!(strs(&v["notes"]).contains("4 hard links"), "{v}");
+    assert_eq!(v["scan_root"], ROOT);
+}
+
+#[test]
+fn explain_lists_the_partners_that_share_the_blocks() {
+    let v = explain("xclone/dirA");
+    let p = v["shared_with"].as_array().unwrap_or_else(|| panic!("no shared_with: {v}"));
+    assert_eq!(p.len(), 1, "{v}");
+    assert_eq!(p[0]["path"], format!("{ROOT}/xclone/dirB/x.bin"));
+    assert_eq!(n(&p[0], "bytes"), 8 * MB);
+    // One clone of eleven: ten partners, each with the 64 MB.
+    let v = explain("clones/clone1.bin");
+    let p = v["shared_with"].as_array().unwrap();
+    assert_eq!(p.len(), 10, "{v}");
+    assert!(p.iter().all(|x| n(x, "bytes") == 64 * MB) && p.iter().any(|x| x["path"] == format!("{ROOT}/clones/base.bin")), "{v}");
+    // A hard link in another directory.
+    let v = explain("hardlinks/sub");
+    let p: Vec<&str> = v["shared_with"].as_array().unwrap().iter().map(|x| x["path"].as_str().unwrap()).collect();
+    assert_eq!(p.len(), 3, "{v}");
+    assert!(p.iter().all(|x| x.starts_with(&format!("{ROOT}/hardlinks/h"))), "{v}");
+    // Nothing shared: no list.
+    assert!(explain("plain").get("shared_with").is_none());
+    assert!(explain("clones").get("shared_with").is_none());
+    // Changed clones share a part of their blocks.
+    let v = vexplain("clone-mod/a.bin");
+    let p = v["shared_with"].as_array().unwrap();
+    assert!(p.len() == 1 && p[0]["path"] == format!("{VOL}/root/clone-mod/b.bin") && n(&p[0], "bytes") == 12 * MB, "{v}");
+}
+
+fn together(subs: &[&str], cache: &str, root: &str) -> Value {
+    let paths: Vec<String> = subs.iter().map(|s| format!("{root}/{s}")).collect();
+    let mut args: Vec<&str> = vec!["explain"];
+    args.extend(paths.iter().map(|s| s.as_str()));
+    args.extend(["--cache", cache]);
+    let (code, v) = run(&args);
+    assert_eq!(code, 0, "{v}");
+    v
+}
+
+#[test]
+fn explain_of_a_set_gives_the_bytes_that_the_set_frees_together() {
+    scan();
+    // Each one alone: 0 and 2 MB. Together: the shared 8 MB also.
+    let v = together(&["xclone/dirA", "xclone/dirB"], CACHE, ROOT);
+    assert_eq!(n(&v["together"], "reclaimable"), 10 * MB, "{v}");
+    assert_eq!(n(&v, "sum_of_items_alone"), 2 * MB);
+    assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    assert!(v.get("shared_with").is_none(), "{v}");
+    // Two clones of eleven: nothing, and the other nine are listed.
+    let v = together(&["clones/base.bin", "clones/clone1.bin"], CACHE, ROOT);
+    assert_eq!(n(&v["together"], "reclaimable"), 0, "{v}");
+    assert_eq!(v["shared_with"].as_array().unwrap().len(), 9, "{v}");
+    // All eleven.
+    let all: Vec<String> = std::iter::once("clones/base.bin".to_string()).chain((1..=10).map(|i| format!("clones/clone{i}.bin"))).collect();
+    let v = together(&all.iter().map(|s| s.as_str()).collect::<Vec<_>>(), CACHE, ROOT);
+    assert_eq!(n(&v["together"], "reclaimable"), 64 * MB, "{v}");
+    // Hard links: three names of four free nothing; all four free the file.
+    let v = together(&["hardlinks/h.bin", "hardlinks/h2.bin", "hardlinks/h3.bin"], CACHE, ROOT);
+    assert_eq!(n(&v["together"], "reclaimable"), 0, "{v}");
+    let v = together(&["hardlinks/h.bin", "hardlinks/h2.bin", "hardlinks/h3.bin", "hardlinks/sub"], CACHE, ROOT);
+    assert_eq!(n(&v["together"], "reclaimable"), 8 * MB, "{v}");
+    // A path below another path of the set is not counted two times.
+    let v = together(&["xclone", "xclone/dirA", "plain/big.bin"], CACHE, ROOT);
+    assert_eq!(n(&v["together"], "reclaimable"), 22 * MB, "{v}");
+    assert_eq!(v["items"][1]["counted_in"], format!("{ROOT}/xclone"));
+    // A small item with no record in the scan is counted with its own value.
+    let v = together(&["plain/big.bin", "plain/small/f1.txt", "compressed"], CACHE, ROOT);
+    assert_eq!(n(&v["together"], "reclaimable"), 12 * MB + 4096 + du_bytes("compressed"), "{v}");
+    assert_eq!(v["items"][1]["in_scan"], false);
+    // Full volume: changed clones. 4 + 4 alone, 12 more together.
+    vol_scan();
+    let v = together(&["root/clone-mod/a.bin", "root/clone-mod/b.bin"], VCACHE, VOL);
+    assert_eq!(n(&v["together"], "reclaimable"), 20 * MB, "{v}");
+    assert_eq!(v["together"]["exact"], true);
+    // Text output.
+    let out = Command::new(BIN).args(["explain", &format!("{ROOT}/xclone/dirA"), &format!("{ROOT}/xclone/dirB"), "--cache", CACHE, "--text"]).output().unwrap();
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(t.contains("Deleted together, these items free 10.5 MB"), "{t}");
+}
+
+#[test]
+fn top_tells_why_the_rows_do_not_add_up() {
+    scan();
+    let (_, v) = run(&["top", &format!("{ROOT}/clones"), "--files", "--cache", CACHE]);
+    assert!(v["items"].as_array().unwrap().is_empty() && strs(&v["notes"]).contains("--by allocated"), "{v}");
+    let (_, v) = run(&["top", &format!("{ROOT}/hardlinks"), "--by", "allocated", "--cache", CACHE]);
+    assert!(n(&v, "shown") > n(&v, "total") && strs(&v["notes"]).contains("hard-linked"), "{v}");
+    let (_, v) = run(&["top", &format!("{ROOT}/xclone"), "--cache", CACHE]);
+    assert!(strs(&v["notes"]).contains("kind rest"), "{v}");
+    let (_, v) = run(&["top", &format!("{ROOT}/plain"), "--cache", CACHE]);
+    assert!(v.get("notes").is_none(), "{v}");
+}
+
+#[test]
+fn no_cache_on_a_query_scans_now_and_writes_nothing() {
+    scan();
+    let caches = concat!(env!("CARGO_MANIFEST_DIR"), "/target/nocache-caches");
+    let _ = std::fs::remove_dir_all(caches);
+    let q = |args: &[&str]| -> (i32, Value) {
+        let out = Command::new(BIN).args(args).env("APFS_DU_CACHE_DIR", caches).output().unwrap();
+        (out.status.code().unwrap(), serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout))))
+    };
+    let (code, v) = q(&["top", ROOT, "--no-cache", "-n", "3"]);
+    assert!(code == 0 && v["scanned"]["reason"].as_str().unwrap().contains("--no-cache") && v["items"][0]["path"] == "clones", "{v}");
+    let (code, v) = q(&["explain", &format!("{ROOT}/xclone/dirA"), &format!("{ROOT}/xclone/dirB"), "--no-cache"]);
+    assert!(code == 0 && n(&v["together"], "reclaimable") == 10 * MB && v["source"] == "live", "{v}");
+    let (code, v) = q(&["explain", &format!("{ROOT}/plain/big.bin"), "--no-cache"]);
+    assert!(code == 0 && n(&v, "reclaimable") == 12 * MB, "{v}");
+    let (code, _) = q(&["tree", VOL, "--no-cache"]);
+    assert_eq!(code, 1);
+    assert!(!std::path::Path::new(caches).exists(), "a cache directory was made");
 }

@@ -168,4 +168,37 @@ Changes after the incident:
 - No cold-cache benchmark of the real disk (needs `sudo purge`).
 - One APFS volume for each scan. Mount points of other volumes are listed and not entered.
 - Dataless (cloud) directories are not entered, because a listing can start a download.
-- Not measured: memory of the last layout on a full volume; a write trace with `fs_usage`.
+- Not measured: a write trace with `fs_usage`; memory of a full-volume scan with the share
+  groups of amendment 14 (the two directory scans in section 8 grew by 0.05 MB and 0.4 MB).
+- `explain` of a set does not find real duplicate copies (same content, different blocks).
+  That needs a read of file contents, which this tool does not do.
+
+## 8. Tests with agents
+
+Two agents got six questions each about a synthetic disk (`scripts/make-devbox.sh`). They had
+only `apfs-du --help`. Each one had to give an answer, its commands, and its opinion of the tool.
+
+First round (version 0.1.21):
+
+| | Codex | opencode, DeepSeek model |
+|---|---|---|
+| Correct answers | 6 of 6 | 6 of 6 |
+| Commands for each question | 6 to 15 | 8 to 38 |
+| Time for each question | 55 to 171 s | 79 to 273 s |
+
+Findings, and what changed (SPEC.md amendments 13 to 15):
+
+- The hint of the stale warning said "Run: apfs-du scan". That command scanned the full disk.
+  Now the hint names the path, and `scan` has no default path.
+- Two clone directories each showed 0 reclaimable bytes, and nothing told that the two together
+  free 84 MB. Now `explain` lists the partners, and `explain A B` gives the value of the set.
+- The agents ran one `explain` for each file, then `ls -li` and `stat`, to find the partners.
+- `--no-cache` on a query was accepted and ignored. Now it works, and an option that a command
+  does not use is an error.
+- `explain` gave no note for a sparse file. `top --files` and `top --by allocated` gave rows
+  that did not add up to the total, with no reason. Now each case has a note.
+- Fields with no description in the help (`flags`, `live`, `other`, `rest`) are described.
+
+Two defects in the size model were found when the test disk was made, before the agents ran:
+a hard-linked file that is also a clone was counted two times, and a cache of one volume
+answered for a volume mounted below it. Both have tests.

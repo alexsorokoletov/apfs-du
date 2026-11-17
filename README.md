@@ -22,10 +22,11 @@ address are the same blocks. A block comes back only when all its owners are del
 
 ```
 cargo build --release          # binary: target/release/apfs-du
-apfs-du scan                   # full Data volume (exact values). Or: apfs-du scan DIR
+apfs-du scan ~                 # one directory. Full disk (exact values, minutes): apfs-du scan /
 apfs-du top ~ -n 15            # 15 largest items below ~ that do not overlap
 apfs-du tree ~/Library --depth 2
 apfs-du explain ~/Library/Caches
+apfs-du explain build-a build-b   # the bytes that the two free when both are deleted
 apfs-du diff                   # what changed between the last two scans
 apfs-du volume                 # container, snapshots, and the gap the scan cannot explain
 apfs-du --help                 # the full interface; sufficient for an agent
@@ -95,4 +96,12 @@ scan the path again first and say so. `--max-age 5m`, `--max-age 0` or `--max-ag
 the limit. A scan of a full volume is not started again automatically: you get a warning with
 the age.
 If no scan covers the path, a query scans it first. A query never starts a scan of a full
-volume: run `apfs-du scan` for that.
+volume: run `apfs-du scan /` for that. `scan` has no default path.
+`--no-cache` on a query reads and writes no cache: it scans the path and answers from memory.
+
+## Shared blocks
+
+`explain PATH` lists the items that use the same blocks (`shared_with`). `explain PATH1 PATH2 ...`
+gives the bytes that the set frees when all of it is deleted (`together`). The cache holds one
+record for each group of items that share blocks; a full disk with 500,000 clone files adds a
+few megabytes.
