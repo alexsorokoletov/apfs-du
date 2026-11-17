@@ -19,9 +19,11 @@ const MAX_AGE: u64 = 60;
 /// A query does not start a scan of a full volume with more files than this (about 2 seconds
 /// of scan). APFS_DU_BIG_VOLUME sets another limit.
 const BIG_VOLUME: u64 = 500_000;
+/// A kept scan is deleted after this number of seconds. APFS_DU_CACHE_TTL sets another limit.
+const CACHE_TTL: u64 = 24 * 3600;
 
 const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk.
-It never changes or deletes your files. It writes only its own cache file.
+It never changes or deletes your files. It writes no file, unless you give --keep.
 
 SIZES (bytes), for each file or directory:
   reclaimable      Bytes that become free if you delete the item. Use this number.
@@ -33,8 +35,8 @@ SIZES (bytes), for each file or directory:
   APFS rules applied: clones, hard links, sparse, compressed and dataless (cloud) files.
 
 COMMANDS
-  scan DIR         Walk DIR and save a cache. Prints a summary. `scan /` is the whole
-                   disk: exact values, but minutes of work and a 12 MB cache.
+  scan DIR         Walk DIR and print a summary. `scan /` is the whole disk: exact
+                   values, but minutes of work. Give --keep to save it for queries.
   top [PATH]       The N largest items below PATH that do not overlap. Large directories
                    are split until no directory is larger than total/N.
   tree [PATH]      Nested view of PATH, largest first.
@@ -42,7 +44,8 @@ COMMANDS
                    that tell why. Two or more paths: the bytes that the set frees when
                    all of it is deleted ("together").
   diff [OLD NEW]   What changed between two cache files. With no arguments: the last
-                   two scans of the same PATH.
+                   two kept scans of the same PATH.
+  clean            Delete all kept scans now.
   volume [PATH]    Container size, free space, snapshots, and the gap between the scan
                    and the bytes the volume uses (gap = snapshots, purgeable, metadata).
 
@@ -80,10 +83,11 @@ OPTIONS
   --files          top: list files only.
   --depth D        tree: levels below PATH (default 2).
   --min SIZE       tree: hide items smaller than SIZE (example: 100M).
-  --cache FILE     Cache file to write or read. Default: ~/Library/Caches/apfs-du/.
-                   APFS_DU_CACHE_DIR sets another directory.
-  --no-cache       Read and write no cache: scan PATH now and answer from memory.
-                   Not for a full volume with more than 500,000 files.
+  --keep           scan, top, tree, explain: save the scan as a cache file (it holds
+                   names of files and directories). It is deleted after 24 hours.
+                   In ~/Library/Caches/apfs-du/; APFS_DU_CACHE_DIR sets another place.
+  --cache FILE     Cache file to write or read, in place of the default one.
+  --no-cache       Read no kept scan: scan PATH now and answer from memory.
   --max-age AGE    top, tree, explain: the oldest cache to use (default 60s).
                    Examples: 30s, 5m, 1h. 0 = scan again each time. never = any age.
   --min-file SIZE  Files smaller than this are summed, not listed (default 1M).
@@ -94,12 +98,13 @@ OPTIONS
   An option that the command does not use is an error.
 
 NOTES
-  top, tree and explain read the cache of the last scan that covers PATH.
-  If no scan covers PATH, they scan PATH first ("scanned" in the result).
-  If the cache is older than --max-age, they scan again first ("rescanned").
+  top, tree and explain scan PATH and answer from memory ("scanned" in the result).
+  For many queries on a large directory, run `apfs-du scan DIR --keep` first: then
+  they read the kept scan and answer in milliseconds.
+  If the kept scan is older than --max-age, they scan again first ("rescanned").
   If fresh scans overlap, the one with the widest root answers (see scan_root).
-  They never start a scan of a full volume with more than 500,000 files: an old
-  scan of one gives "stale" with the age.
+  They never start a scan of a full volume with more than 500,000 files: run
+  `apfs-du scan / --keep` one time. An old kept scan of it gives "stale" with the age.
   "partial": true means some paths were not read (see "unscanned"). Give the terminal
   Full Disk Access to read them.
   A scan of a directory cannot see partners of clones outside it, so it can give a
@@ -116,7 +121,7 @@ Exit codes: 0 success, 1 error, 2 usage error, 3 partial scan (results are valid
 "#;
 
 #[derive(Clone)]
-struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64, max_age: Option<u64>, max_age_set: bool, given: Vec<String> }
+struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, keep: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64, max_age: Option<u64>, max_age_set: bool, given: Vec<String> }
 
 /// True = text for a person. False = JSON.
 static TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -172,7 +177,7 @@ fn parse_age(s: &str) -> Option<Option<u64>> {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN, max_age: Some(MAX_AGE), max_age_set: false, given: vec![] };
+    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, keep: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN, max_age: Some(MAX_AGE), max_age_set: false, given: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
@@ -189,6 +194,7 @@ fn parse_args() -> Args {
             "--min" => a.min = parse_size(&val("--min")).unwrap_or_else(|| usage("--min needs a size, for example 100M")),
             "--cache" => a.cache = Some(PathBuf::from(val("--cache"))),
             "--no-cache" => a.no_cache = true,
+            "--keep" => a.keep = true,
             "--min-file" => a.min_file = parse_size(&val("--min-file")).unwrap_or_else(|| usage("--min-file needs a size, for example 1M")),
             "--threads" => a.threads = Some(val("--threads").parse().unwrap_or_else(|_| usage("--threads needs a number"))),
             "--background" => a.background = true,
@@ -201,7 +207,7 @@ fn parse_args() -> Args {
         }
     }
     // An option that the command does not use is an error: a silent "no effect" misleads.
-    const SCAN: [&str; 7] = ["--cache", "--no-cache", "--min-file", "--threads", "--background", "--exact", "--map-min"];
+    const SCAN: [&str; 8] = ["--keep", "--cache", "--no-cache", "--min-file", "--threads", "--background", "--exact", "--map-min"];
     let own: &[&str] = match a.cmd.as_str() {
         "top" => &["-n", "--by", "--files", "--max-age"],
         "tree" => &["-n", "--by", "--depth", "--min", "--max-age"],
@@ -216,6 +222,7 @@ fn parse_args() -> Args {
         if matches!(g, "--json" | "--text" | "--format") || own.contains(&g) || (scans && SCAN.contains(&g)) { continue; }
         if !a.cmd.is_empty() { usage(&format!("option {g} does not apply to {}", a.cmd)); }
     }
+    if a.keep && a.no_cache { usage("--keep and --no-cache do not go together"); }
     a
 }
 
@@ -261,6 +268,22 @@ fn secure_cache_dir(d: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn cache_ttl() -> u64 { std::env::var("APFS_DU_CACHE_TTL").ok().and_then(|x| x.parse().ok()).unwrap_or(CACHE_TTL) }
+
+/// Deletes the files in the cache directory that are older than `ttl` seconds (0 = all).
+/// Returns the number of files and their bytes. The cache holds names of files: it must not
+/// stay on the disk for longer than the caller asked.
+fn delete_caches(ttl: u64) -> (u64, u64) {
+    let dir = match std::env::var_os("APFS_DU_CACHE_DIR").filter(|d| !d.is_empty()) { Some(d) => PathBuf::from(d), None => match home() { Some(h) => h.join("Library/Caches/apfs-du"), None => return (0, 0) } };
+    let (mut count, mut bytes) = (0, 0);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(md) = e.metadata() else { continue };
+        let old = md.modified().ok().and_then(|m| m.elapsed().ok()).is_none_or(|d| d.as_secs() >= ttl);
+        if md.is_file() && old && std::fs::remove_file(e.path()).is_ok() { count += 1; bytes += md.len(); }
+    }
+    (count, bytes)
+}
+
 fn default_cache(root: &[u8]) -> PathBuf {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in root { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
@@ -296,7 +319,7 @@ fn find_cache(path: Option<&[u8]>, fresh: Option<u64>) -> Result<PathBuf, String
     }
     best.map(|b| b.1).ok_or_else(|| match path {
         Some(q) => format!("no scan covers {}. Run: apfs-du scan {}", String::from_utf8_lossy(q), String::from_utf8_lossy(q)),
-        None => "no scan found. Run: apfs-du scan PATH".to_string(),
+        None => "no kept scan found. Give a PATH, or run: apfs-du scan PATH --keep".to_string(),
     })
 }
 
@@ -359,14 +382,16 @@ fn cmd_scan(a: &Args) -> i32 {
     if !is_dir(&root) { fail(&format!("{} is not a directory. scan needs a directory. For one file: apfs-du explain FILE", show(&root))); }
     let s = run_scan(root, a, None);
     let (t, st) = (s.tree(), &s.out.stats);
-    let mut cache_json = "null".to_string();
-    if !a.no_cache {
+    let mut cache_json = "null,\"cache_hint\":\"Not saved: no file was written. To save the scan (24 h) so that top, tree and explain answer at once: add --keep\"".to_string();
+    if a.keep || a.cache.is_some() {
         let path = a.cache.clone().unwrap_or_else(|| default_cache(&s.root));
         if a.cache.is_none() { secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e)); }
         let len = save(&t, &path);
         // A query does not scan a large full volume again: that scan is long and loads the machine.
         let fresh = match a.max_age { Some(max) if !is_big_volume(&s.root) => max.to_string(), _ => "null".into() };
-        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh}}}", esc(&path.to_string_lossy()));
+        // A file that the caller names with --cache is not deleted by the tool.
+        let expires = if a.cache.is_none() { cache_ttl().to_string() } else { "null".into() };
+        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh},\"expires_in_s\":{expires}}}", esc(&path.to_string_lossy()));
     }
     let secs = s.elapsed.as_secs_f64().max(1e-9);
     let top: Vec<String> = t.children(0).take(10).map(|c| {
@@ -414,35 +439,32 @@ fn common_dir(paths: &[Vec<u8>]) -> Vec<u8> {
 
 /// Finds or makes the scan that answers for `path`. Returns the scan, a note for the result
 /// ("scanned", "rescanned" or "stale"), and the source name.
-/// `auto`: scan the path if no cache covers it.
-fn load(a: &Args, path: Option<&[u8]>, auto: bool) -> (Loaded, String, &'static str) {
-    let no_volume = |p: &[u8]| -> ! { fail(&format!("{} is a large full volume. A query does not start a scan of it (minutes, loads the machine). Run: apfs-du scan {}", show(p), show(p))) };
-    if a.no_cache {
-        let p = path.unwrap_or_else(|| usage("--no-cache needs a PATH to scan"));
-        if !is_dir(p) { fail(&format!("{} is a file. Use explain for one file.", show(p))); }
-        if is_big_volume(p) { no_volume(p); }
-        let s = run_scan(p.to_vec(), a, None);
-        let note = format!("\"scanned\":{{\"reason\":\"--no-cache: no cache was read or written\",\"scan_ms\":{}}},", s.elapsed.as_millis());
-        return (Loaded::Mem(Box::new(s)), note, "live");
-    }
+/// With no kept scan for the path, the path is scanned now and the answer comes from memory.
+/// No file is written, unless the caller gives --keep.
+fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
+    let found = match &a.cache {
+        Some(c) => Ok(c.clone()),
+        None if a.no_cache => Err(String::new()),
+        None => find_cache(path, Some(a.max_age.unwrap_or(u64::MAX))),
+    };
     let mut note = String::new();
-    let cpath = match &a.cache {
-        Some(c) => c.clone(),
-        None => find_cache(path, Some(a.max_age.unwrap_or(u64::MAX))).unwrap_or_else(|e| match path {
-            // No scan covers the path: scan it now. Not a full volume: that scan is long and
-            // loads the machine, so the caller must ask for it.
-            Some(p) if is_dir(p) && is_big_volume(p) => no_volume(p),
-            Some(p) if is_dir(p) && auto => {
-                let s = run_scan(p.to_vec(), a, None);
-                let c = default_cache(&s.root);
+    let cpath = match found {
+        Ok(c) => c,
+        Err(e) => {
+            // No kept scan covers the path: scan it now. Not a large full volume: that scan is
+            // long and loads the machine, so the caller must ask for it.
+            let Some(p) = path else { fail(&e) };
+            if !is_dir(p) { fail(&format!("{} is a file. Use explain for one file.", show(p))); }
+            if is_big_volume(p) { fail(&format!("{} is a large full volume. A query does not start a scan of it (minutes, loads the machine). Run: apfs-du scan {} --keep", show(p), show(p))); }
+            let s = run_scan(p.to_vec(), a, None);
+            let why = if a.no_cache { "--no-cache: no cache was read or written" } else if a.keep { "no kept scan covers this path. The scan is saved now (--keep)" } else { "no kept scan covers this path. No file was written. For many queries on a large directory, add --keep one time" };
+            if a.keep {
                 secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e));
-                save(&s.tree(), &c);
-                note = format!("\"scanned\":{{\"reason\":\"no scan of this path was in the cache\",\"scan_ms\":{}}},", s.elapsed.as_millis());
-                c
+                save(&s.tree(), &default_cache(&s.root));
             }
-            Some(p) if !auto => fail(&format!("no scan covers all the paths. Run: apfs-du scan {}", show(p))),
-            _ => fail(&e),
-        }),
+            let note = format!("\"scanned\":{{\"reason\":\"{why}\",\"scan_ms\":{}}},", s.elapsed.as_millis());
+            return (Loaded::Mem(Box::new(s)), note, "live");
+        }
     };
     let mut m = Mapped::open(&cpath).unwrap_or_else(|e| fail(&e));
     // The cache is too old: scan again, or tell the reader. A cache file that the caller
@@ -452,7 +474,7 @@ fn load(a: &Args, path: Option<&[u8]>, auto: bool) -> (Loaded, String, &'static 
         if old.2.flags & tree::HEADER_VOLUME_ROOT != 0 && is_big_volume(&old.1) {
             // The hint names a path. A bare "scan" must never read as "scan the full disk".
             let dir = match path { Some(p) if p != &old.1[..] && is_dir(p) => show(p).into_owned(), _ => "DIR".into() };
-            let hint = format!("This is a scan of a large full volume. A query does not start it again. For new values of one directory: apfs-du scan {dir}  For the full volume (minutes, loads the machine): apfs-du scan {}", show(&old.1));
+            let hint = format!("This is a kept scan of a large full volume. A query does not start it again. For new values of one directory: apfs-du scan {dir}  For the full volume (minutes, loads the machine): apfs-du scan {} --keep", show(&old.1));
             note = format!("\"stale\":{{\"age_s\":{},\"max_age_s\":{max},\"hint\":{}}},", old.0, esc(&hint));
         } else if is_dir(&old.1) {
             let again = Args { min_file: old.2.min_file, exact: old.2.flags & tree::HEADER_EXACT != 0, ..a.clone() };
@@ -494,7 +516,7 @@ fn cmd_query(a: &Args) -> i32 {
             return 0;
         }
     }
-    let (loaded, note, source) = load(a, path.as_deref(), !many);
+    let (loaded, note, source) = load(a, path.as_deref());
     let t = loaded.tree();
     let out = if many {
         let found: Vec<Option<u32>> = paths.iter().map(|p| t.find(p)).collect();
@@ -540,7 +562,7 @@ fn cmd_diff(a: &Args) -> i32 {
             let p = a.pos.first().map(|s| canon(s));
             let cur = match &a.cache { Some(c) => c.clone(), None => find_cache(p.as_deref(), None).unwrap_or_else(|e| fail(&e)) };
             let prev = cur.with_extension("prev");
-            if !prev.exists() { fail("there is only one scan of this path. Run scan again later, then diff."); }
+            if !prev.exists() { fail("there is only one kept scan of this path. Run apfs-du scan PATH --keep again later, then diff."); }
             (prev, cur)
         }
         _ => usage("diff takes two cache files, or one PATH, or nothing"),
@@ -567,11 +589,14 @@ fn cmd_volume(a: &Args) -> i32 {
 fn main() {
     pick_format();
     let a = parse_args();
+    // Kept scans that are too old are deleted by each run.
+    delete_caches(cache_ttl());
     let code = match a.cmd.as_str() {
         "scan" => cmd_scan(&a),
         "top" | "tree" | "explain" => cmd_query(&a),
         "diff" => cmd_diff(&a),
         "volume" => cmd_volume(&a),
+        "clean" => { let (n, b) = delete_caches(0); emit(&format!("{{\"schema\":1,\"command\":\"clean\",\"deleted\":{n},\"bytes\":{b}}}")); 0 }
         "" => { print!("{HELP}"); 2 }
         c => usage(&format!("unknown command {c}")),
     };

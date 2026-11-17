@@ -4,7 +4,8 @@ Read-only disk space analyzer for macOS APFS, made for coding agents (Claude Cod
 It tells an agent how many bytes come back when a path is deleted, with the APFS rules applied:
 clones, hard links, sparse files, compressed files, dataless (cloud) files, and snapshots.
 
-Rust, native arm64. Output is JSON. The tool never deletes or changes files.
+Rust, native arm64. Output is JSON. The tool never deletes or changes files, and it writes no
+file unless you give `--keep`.
 
 ## Why not `du`
 
@@ -22,18 +23,20 @@ address are the same blocks. A block comes back only when all its owners are del
 
 ```
 cargo build --release          # binary: target/release/apfs-du
-apfs-du scan ~                 # one directory. Full disk (exact values, minutes): apfs-du scan /
-apfs-du top ~ -n 15            # 15 largest items below ~ that do not overlap
+apfs-du top ~/Library -n 15    # 15 largest items that do not overlap (scans, answers from memory)
+apfs-du scan ~ --keep          # save the scan (24 h): the queries below then answer in milliseconds
+apfs-du scan / --keep          # full disk: exact values, minutes of work
 apfs-du tree ~/Library --depth 2
 apfs-du explain ~/Library/Caches
 apfs-du explain build-a build-b   # the bytes that the two free when both are deleted
-apfs-du diff                   # what changed between the last two scans
+apfs-du diff                   # what changed between the last two kept scans
+apfs-du clean                  # delete all kept scans now
 apfs-du volume                 # container, snapshots, and the gap the scan cannot explain
 apfs-du --help                 # the full interface; sufficient for an agent
 ```
 
-`top`, `tree`, `explain` and `diff` read the scan cache (about 12 MB for a 5.5M-entry volume) and
-answer in milliseconds.
+With a kept scan (about 13 MB for a 5.6M-entry volume), `top`, `tree`, `explain` and `diff` answer
+in milliseconds.
 
 ## Sizes
 
@@ -58,7 +61,7 @@ full volume.
 
 ```
 ./scripts/make-fixtures.sh     # APFS disk image with clone, hard-link, sparse, compressed cases (no sudo)
-cargo test --test fixtures     # 45 tests; expected numbers come from the fixture definition and from du
+cargo test --test fixtures     # 47 tests; expected numbers come from the fixture definition and from du
 cargo test --test delete       # predicts the reclaim, deletes, compares with the real free-space change
 ./scripts/bench.sh DIR         # compare with du, GNU du, dust, dua
 ```
@@ -89,19 +92,28 @@ run also sets the git hooks path to `.githooks`. After that, each commit install
 JSON when an agent or a pipe reads the output; text when a person runs the tool in a terminal.
 Force one with `--json`, `--text`, `--format json|text` or `APFS_DU_FORMAT`.
 
+## Kept scans (the cache)
+
+A scan holds the names of your directories and of your large files. That is private data, so
+the default is: no file. `top`, `tree` and `explain` scan the path and answer from memory.
+
+`--keep` saves the scan in `~/Library/Caches/apfs-du/` (owner only). Each run of the tool deletes
+kept scans older than 24 hours (`APFS_DU_CACHE_TTL` sets seconds). `apfs-du clean` deletes all of
+them now. A file that you name with `--cache FILE` is yours: the tool does not delete it.
+
 ## Cache age
 
-`top`, `tree` and `explain` read the cache of the last scan. If it is older than 60 seconds they
-scan the path again first and say so. `--max-age 5m`, `--max-age 0` or `--max-age never` change
+`top`, `tree` and `explain` read a kept scan that covers the path. If it is older than 60 seconds
+they scan the path again first and say so. `--max-age 5m`, `--max-age 0` or `--max-age never` change
 the limit. A scan of a full volume is not started again automatically: you get a warning with
 the age.
-If no scan covers the path, a query scans it first. A query never starts a scan of a large full
+If no kept scan covers the path, a query scans it first. A query never starts a scan of a large full
 volume (more than 500,000 files; `APFS_DU_BIG_VOLUME` sets another limit): run `apfs-du scan /`
 for that. A small volume (a disk image, a USB stick) is scanned as a directory is. `scan` has
 no default path.
 If fresh scans overlap, the scan with the widest root answers, because it knows more partners
 of shared blocks. If no scan is fresh, the scan with the most specific root is made again.
-`--no-cache` on a query reads and writes no cache: it scans the path and answers from memory.
+`--no-cache` on a query reads no kept scan: it scans the path and answers from memory.
 
 ## Shared blocks
 

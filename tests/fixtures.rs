@@ -251,14 +251,14 @@ fn cache_is_private_and_never_in_a_shared_directory() {
     let home = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fake-home");
     let _ = std::fs::remove_dir_all(home);
     std::fs::create_dir_all(home).unwrap();
-    let out = Command::new(BIN).args(["scan", concat!(env!("CARGO_MANIFEST_DIR"), "/src")]).env("HOME", home).output().unwrap();
+    let out = Command::new(BIN).args(["scan", concat!(env!("CARGO_MANIFEST_DIR"), "/src"), "--keep"]).env("HOME", home).output().unwrap();
     assert!(out.status.success());
     let d = format!("{home}/Library/Caches/apfs-du");
     assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
     // A symlink in place of the cache directory is refused.
     std::fs::remove_dir_all(&d).unwrap();
     std::os::unix::fs::symlink("/tmp", &d).unwrap();
-    let out = Command::new(BIN).args(["scan", concat!(env!("CARGO_MANIFEST_DIR"), "/src")]).env("HOME", home).output().unwrap();
+    let out = Command::new(BIN).args(["scan", concat!(env!("CARGO_MANIFEST_DIR"), "/src"), "--keep"]).env("HOME", home).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("not a directory of this user"));
 }
@@ -449,9 +449,13 @@ fn a_query_with_no_scan_scans_the_path_first() {
     let (code, v) = q(&["tree", dir]);
     assert_eq!(code, 0);
     assert!(v["scanned"]["scan_ms"].is_u64() && v["command"] == "tree" && n(&v, "allocated") >= 2 << 20, "{v}");
-    // The next query uses the cache.
+    // Nothing was written, so the next query scans again. With --keep it saves the scan,
+    // and the query after that uses the cache.
+    assert!(!std::path::Path::new(caches).exists(), "a cache was written with no --keep");
+    let (_, v) = q(&["top", dir, "--keep"]);
+    assert!(v["scanned"].is_object(), "{v}");
     let (_, v) = q(&["top", dir]);
-    assert!(v["scanned"].is_null() && v["rescanned"].is_null(), "{v}");
+    assert!(v["scanned"].is_null() && v["rescanned"].is_null() && v["command"] == "top", "{v}");
     // One file needs no scan.
     let _ = std::fs::remove_dir_all(caches);
     let (code, v) = q(&["explain", &format!("{dir}/sub/big.bin")]);
@@ -475,7 +479,7 @@ fn a_cache_of_another_volume_does_not_answer_for_a_volume_mounted_below_it() {
     };
     // The parent directory of the mount point is on the main disk. Its scan stops at the mount.
     let parent = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/..");
-    q(&["scan", &format!("{}/target", std::fs::canonicalize(parent).unwrap().display()), "--threads", "1"]);
+    q(&["scan", &format!("{}/target", std::fs::canonicalize(parent).unwrap().display()), "--threads", "1", "--keep"]);
     let v = q(&["top", ROOT]);
     assert!(v["scanned"].is_object(), "answered from the cache of the other volume: {v}");
     assert!(n(&v, "total") > 100 << 20, "{v}");
@@ -650,8 +654,8 @@ fn a_fresh_scan_of_more_of_the_disk_wins_over_a_scan_of_a_part() {
     let _ = std::fs::remove_dir_all(caches);
     let q = |args: &[&str]| run_env(args, &[("APFS_DU_CACHE_DIR", caches)]).1;
     let sub = format!("{VOL}/root/hardlinks/sub");
-    q(&["scan", VOL]);
-    q(&["scan", &sub]);
+    q(&["scan", VOL, "--keep"]);
+    q(&["scan", &sub, "--keep"]);
     let v = q(&["explain", &sub]);
     assert!(v["scan_root"] == VOL && v["shared_with"].as_array().is_some_and(|p| p.len() == 3), "{v}");
     // No scan is fresh: the scan of the part is the one to make again.
@@ -749,4 +753,55 @@ fn rest_is_one_name_in_tree_and_top_and_tells_what_the_bytes_are() {
     let out = Command::new(BIN).arg("--help").output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(!text.contains("other, omitted") && text.contains("shared_between_children"), "{text}");
+}
+
+#[test]
+fn no_file_is_written_unless_the_caller_gives_keep() {
+    // The cache holds names of files and directories: private data. Default: no file.
+    scan();
+    let caches = concat!(env!("CARGO_MANIFEST_DIR"), "/target/keep-caches");
+    let _ = std::fs::remove_dir_all(caches);
+    let dir = format!("{ROOT}/xclone");
+    let q = |args: &[&str]| run_env(args, &[("APFS_DU_CACHE_DIR", caches)]);
+    let files = || std::fs::read_dir(caches).map(|d| d.count()).unwrap_or(0);
+    let (code, v) = q(&["scan", &dir]);
+    assert!(code == 0 && v["cache"].is_null() && v["cache_hint"].as_str().unwrap().contains("--keep"), "{v}");
+    for cmd in ["top", "tree", "explain"] {
+        let (code, v) = q(&[cmd, &dir]);
+        assert!(code == 0 && v["scanned"].is_object() && v["source"].as_str().is_none_or(|s| s == "live"), "{cmd}: {v}");
+    }
+    // A set of paths needs no scan before it.
+    let (code, v) = q(&["explain", &format!("{dir}/dirA"), &format!("{dir}/dirB")]);
+    assert!(code == 0 && n(&v["together"], "reclaimable") == 10 * MB, "{v}");
+    assert_eq!(files(), 0, "a file was written with no --keep");
+    // --keep saves the scan, and tells when it expires.
+    let (_, v) = q(&["scan", &dir, "--keep"]);
+    assert!(n(&v["cache"], "expires_in_s") == 24 * 3600 && n(&v["cache"], "bytes") > 0, "{v}");
+    assert_eq!(files(), 1);
+    let (_, v) = q(&["top", &dir]);
+    assert!(v["scanned"].is_null(), "{v}");
+    let (code, v) = q(&["scan", &dir, "--keep", "--no-cache"]);
+    assert!(code == 2, "{v}");
+    // clean deletes all kept scans.
+    let (code, v) = q(&["clean"]);
+    assert!(code == 0 && n(&v, "deleted") == 1 && n(&v, "bytes") > 0, "{v}");
+    assert_eq!(files(), 0);
+    let (code, v) = q(&["clean"]);
+    assert!(code == 0 && n(&v, "deleted") == 0, "{v}");
+}
+
+#[test]
+fn a_kept_scan_is_deleted_when_it_expires() {
+    scan();
+    let caches = concat!(env!("CARGO_MANIFEST_DIR"), "/target/expire-caches");
+    let _ = std::fs::remove_dir_all(caches);
+    let dir = format!("{ROOT}/plain");
+    run_env(&["scan", &dir, "--keep"], &[("APFS_DU_CACHE_DIR", caches)]);
+    run_env(&["scan", &dir, "--keep"], &[("APFS_DU_CACHE_DIR", caches)]); // makes the .prev copy
+    assert_eq!(std::fs::read_dir(caches).unwrap().count(), 2);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    // Each run deletes the scans that are older than the limit (here: 1 second).
+    let (code, v) = run_env(&["top", &dir, "--max-age", "never"], &[("APFS_DU_CACHE_DIR", caches), ("APFS_DU_CACHE_TTL", "1")]);
+    assert!(code == 0 && v["scanned"].is_object(), "{v}");
+    assert_eq!(std::fs::read_dir(caches).unwrap().count(), 0);
 }

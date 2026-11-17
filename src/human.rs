@@ -138,11 +138,14 @@ fn scan(v: &Value, out: &mut String) {
     }
     if v["cache"].is_object() {
         match v["cache"]["fresh_for_s"].as_u64() {
-            Some(f) => { let _ = writeln!(out, "Saved to the cache. top, tree and explain use it for {}, then they scan again.", age(f)); }
-            None => out.push_str("Saved to the cache. top, tree and explain use it until you run scan again.\n"),
+            Some(f) => { let _ = writeln!(out, "Saved. top, tree and explain use it for {}, then they scan again.", age(f)); }
+            None => out.push_str("Saved. top, tree and explain use it until you run scan again.\n"),
         }
-        out.push_str("Next: apfs-du top PATH, apfs-du tree PATH, apfs-du explain PATH\n");
+        if let Some(e) = v["cache"]["expires_in_s"].as_u64() { let _ = writeln!(out, "The saved scan holds names of files. It is deleted after {}. To delete it now: apfs-du clean", age(e)); }
+    } else {
+        out.push_str("Not saved: no file was written. To save the scan for queries: add --keep\n");
     }
+    out.push_str("Next: apfs-du top PATH, apfs-du tree PATH, apfs-du explain PATH\n");
 }
 
 fn shared_with(v: &Value, out: &mut String) {
@@ -231,7 +234,7 @@ pub fn render(json: &str) -> String {
     }
     let r = &v["rescanned"];
     if r.is_object() { let _ = writeln!(out, "The cache was {} old (limit {}): scanned again in {:.1} seconds.", age(n(r, "old_age_s")), age(n(r, "max_age_s")), n(r, "scan_ms") as f64 / 1000.0); }
-    if v["scanned"].is_object() { let _ = writeln!(out, "No scan of this path was in the cache: scanned in {:.1} seconds.", n(&v["scanned"], "scan_ms") as f64 / 1000.0); }
+    if v["scanned"].is_object() { let _ = writeln!(out, "Scanned now in {:.1} seconds.", n(&v["scanned"], "scan_ms") as f64 / 1000.0); }
     let st = &v["stale"];
     if st.is_object() { let _ = writeln!(out, "Warning: this scan is {} old. Deleted or new files are not in it. {}", age(n(st, "age_s")), s(st, "hint")); }
     match s(&v, "command") {
@@ -241,6 +244,7 @@ pub fn render(json: &str) -> String {
         "explain" => explain(&v, &mut out),
         "diff" => diff(&v, &mut out),
         "volume" => volume_lines(&v, &mut out),
+        "clean" => { let _ = writeln!(out, "Deleted {} ({}).", plural(n(&v, "deleted"), "kept scan file"), size(n(&v, "bytes"))); }
         _ => return json.to_string(),
     }
     out

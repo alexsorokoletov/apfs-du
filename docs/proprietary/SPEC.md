@@ -1,6 +1,6 @@
 # apfs-du specification
 
-Version: 0.5 (2026-11-16). Status: implemented; see REPORT.md for measured results.
+Version: 0.6 (2026-11-17). Status: implemented; see REPORT.md for measured results.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -106,8 +106,8 @@ tool marks the `reclaimable` value of that node as an estimate.
 
 - The tool reads metadata only. It never reads file contents.
 - There is no sort by disk order, because an SSD has no seek penalty.
-- The scan writes nothing. After the scan, the tool writes one cache file.
-- `--no-cache` gives a run with zero writes.
+- The scan writes nothing. The tool writes one cache file only if the caller gives `--keep`
+  (amendment 17). The default run has zero writes.
 - Test fixtures are small and are built one time, to keep SSD wear low.
 
 ### 5.5 "ARM optimized"
@@ -268,3 +268,17 @@ These points changed after the spike and the first real scans. REPORT.md gives t
       no file row.
     - Scan memory on the full Data volume with the share groups is measured: 116.3 MB peak
       (5.58M entries, 503,000 full clones, 2 threads, 171 s), cache 13.4 MB. V8 passes.
+17. No file unless the caller asks. A scan holds the names of directories and of large files,
+    also from folders that macOS protects (if the terminal has Full Disk Access). The cache
+    directory does not have that protection. So:
+    - `scan`, `top`, `tree` and `explain` write no file by default. A query with no kept scan
+      scans the path and answers from memory (`scanned`). This is also true for a set of paths.
+    - `--keep` saves the scan. `--cache FILE` also writes, to the file that the caller names.
+    - Each run deletes kept scans older than 24 hours (`APFS_DU_CACHE_TTL`, in seconds).
+      `clean` deletes all kept scans. A file named with `--cache` is not deleted.
+    - The scan result gives `cache.expires_in_s`, or `cache_hint` when nothing was saved.
+    - A kept scan of a directory that is older than `--max-age` is made again and saved again,
+      because the caller asked for the file.
+    - `--no-cache` means: read no kept scan.
+    This replaces the automatic cache of amendments 11 and 12. The cost: without `--keep`,
+    each query on a large directory is a new scan.
