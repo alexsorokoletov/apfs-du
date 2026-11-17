@@ -228,6 +228,25 @@ The causes, and what changed (SPEC.md amendment 16):
 Not changed: a finder for files with equal content (it
 must read file contents, which section 5.4 of the specification does not permit).
 
+Third round (version 0.1.28: `--keep`, no file by default, `rest`, `shared_inside`):
+
+| | Codex | opencode, DeepSeek model |
+|---|---|---|
+| Correct answers | 6 of 6 | 6 of 6 |
+| Commands for each question | 3 to 9 | 10 to 40 |
+| Commands in total (round 1, 2, 3) | 56, 63, 37 | 111, 160, 105 |
+| Time for each question | 43 to 124 s | 89 to 464 s |
+
+Findings, and what changed (SPEC.md amendment 18):
+
+- With no kept scan, each query made its own scan. Now `batch` answers many queries with one.
+- `explain` of one 100 MB clone with no scan blamed "one small file". The note is correct now.
+- A file that is a hard link and a clone was counted two times in the allocated bytes of a set.
+- `volume` with no kept scan gave no gap and no reason.
+- `gap_causes` gave one cause as a fact.
+- One agent hashed all files to find duplicates (40 commands). The `dupes` command is the
+  answer (DUPES.md).
+
 Two defects in the size model were found when the test disk was made, before the agents ran:
 a hard-linked file that is also a clone was counted two times, and a cache of one volume
 answered for a volume mounted below it. Both have tests.

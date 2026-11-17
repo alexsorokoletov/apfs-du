@@ -1,6 +1,6 @@
 # apfs-du specification
 
-Version: 0.6 (2026-11-17). Status: implemented; see REPORT.md for measured results.
+Version: 0.7 (2026-11-17). Status: implemented; see REPORT.md for measured results.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -72,7 +72,7 @@ tool marks the `reclaimable` value of that node as an estimate.
 
 ## 4. Agent surface
 
-- Sub-commands: `scan`, `top`, `tree`, `explain <path>...`, `diff`, `volume`.
+- Sub-commands: `scan`, `top`, `tree`, `explain <path>...`, `batch`, `diff`, `volume`, `clean`.
 - JSON output with a schema version. The order of the output is deterministic.
 - Output format (amendment 8): JSON for an agent or a pipe, text for a person in a terminal.
 - Limits that control output size: top-N, depth, minimum size.
@@ -288,3 +288,16 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     This replaces the automatic cache of amendments 11 and 12. Costs: without `--keep`, each
     query on a large directory is a new scan; a kept scan in a directory that the caller does
     not visit again stays until the caller deletes it; the caller must not commit the file.
+18. Changes after the third round of tests with agents (REPORT.md section 8).
+    - `batch DIR -- QUERY -- QUERY ...`: one scan of DIR answers many `top`, `tree` and
+      `explain` queries. Relative paths are relative to DIR; a path outside DIR is an error.
+      The result is `{"command":"batch","results":[...]}` with the usual result of each query.
+      Reason: with no kept scan, each single query makes its own scan.
+    - `explain FILE` with no scan, for a file that can share blocks: the note says that one
+      file alone does not show its partners, and `shared_outside` is null (it was 0, with a
+      note about a small file).
+    - A file that is a hard link and also a clone: a set counts its allocated bytes one time
+      (share group flag `SHARE_ALLOC`; cache version 4).
+    - `volume` with no kept scan of the volume root: a small volume is scanned now, in memory,
+      for the gap. For a large volume the result has `reconcile_hint`.
+    - `gap_causes` gives possible causes, not a fact.

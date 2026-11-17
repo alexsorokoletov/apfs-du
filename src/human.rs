@@ -115,7 +115,7 @@ fn volume_lines(v: &Value, out: &mut String) {
     if r.is_object() {
         let _ = writeln!(out, "The scan explains {} of {}. Gap: {} ({}%) = {}.",
             size(n(r, "scanned_max")), size(n(r, "volume_used_at_scan")), size(n(r, "gap")), r["gap_pct"], s(r, "gap_causes"));
-    }
+    } else if let Some(h) = v["reconcile_hint"].as_str() { let _ = writeln!(out, "{h}"); }
 }
 
 fn scan(v: &Value, out: &mut String) {
@@ -245,6 +245,9 @@ pub fn render(json: &str) -> String {
         "explain" => explain(&v, &mut out),
         "diff" => diff(&v, &mut out),
         "volume" => volume_lines(&v, &mut out),
+        "batch" => {
+            for r in v["results"].as_array().into_iter().flatten() { out.push('\n'); out.push_str(&render(&r.to_string())); }
+        }
         "clean" => { let _ = writeln!(out, "Deleted {} ({}).", plural(n(&v, "deleted"), "kept scan file"), size(n(&v, "bytes"))); }
         _ => return json.to_string(),
     }
