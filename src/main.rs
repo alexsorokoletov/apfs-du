@@ -51,6 +51,10 @@ COMMANDS
                    contents: 128K, then 1M of samples for each candidate ("probable").
                    --confirm reads the full files. --min SIZE: smallest file (10M).
                    --max-read SIZE: read budget (2G).
+  batch DIR -- QUERY -- QUERY ...
+                   One scan of DIR answers many top, tree and explain queries (their
+                   paths are relative to DIR). Use it for more than one question:
+                   apfs-du batch ~/proj -- top . -n 5 -- explain a b -- tree src
   clean            Delete the kept scans in the current directory now.
   volume [PATH]    Container size, free space, snapshots, and the gap between the scan
                    and the bytes the volume uses (gap = snapshots, purgeable, metadata).
@@ -184,9 +188,9 @@ fn parse_age(s: &str) -> Option<Option<u64>> {
     num.parse::<u64>().ok().map(|v| Some(v * mul))
 }
 
-fn parse_args() -> Args {
+fn parse_args(argv: Vec<String>) -> Args {
     let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, keep: false, max_read: 2 << 30, confirm: false, min_set: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN, max_age: Some(MAX_AGE), max_age_set: false, given: vec![] };
-    let mut it = std::env::args().skip(1);
+    let mut it = argv.into_iter();
     while let Some(x) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
         if x.starts_with('-') && x.len() > 1 { a.given.push(x.clone()); }
@@ -223,11 +227,12 @@ fn parse_args() -> Args {
         "tree" => &["-n", "--by", "--depth", "--min", "--max-age"],
         "explain" => &["--max-age"],
         "dupes" => &["-n", "--min", "--max-read", "--confirm", "--max-age"],
+        "batch" => &["--max-age"],
         "diff" => &["-n", "--by", "--cache"],
         "volume" => &["--cache"],
         _ => &[],
     };
-    let scans = matches!(a.cmd.as_str(), "scan" | "top" | "tree" | "explain" | "dupes");
+    let scans = matches!(a.cmd.as_str(), "scan" | "top" | "tree" | "explain" | "dupes" | "batch");
     for g in &a.given {
         let g = g.as_str();
         if matches!(g, "--json" | "--text" | "--format") || own.contains(&g) || (scans && SCAN.contains(&g)) { continue; }
@@ -465,7 +470,7 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
             if !is_dir(p) { fail(&format!("{} is a file. Use explain for one file.", show(p))); }
             if is_big_volume(p) { fail(&format!("{} is a large full volume. A query does not start a scan of it (minutes, loads the machine). Run: apfs-du scan {} --keep", show(p), show(p))); }
             let s = run_scan(p.to_vec(), a, None);
-            let why = if a.no_cache { "--no-cache: no cache was read or written" } else if a.keep { "no kept scan covers this path. The scan is saved now in the current directory (--keep). It holds names of files: delete it when you are done with apfs-du clean" } else { "no kept scan covers this path. No file was written. For many queries on a large directory, add --keep one time" };
+            let why = if a.no_cache { "--no-cache: no cache was read or written" } else if a.keep { "no kept scan covers this path. The scan is saved now in the current directory (--keep). It holds names of files: delete it when you are done with apfs-du clean" } else { "no kept scan covers this path. No file was written. For more questions with one scan: apfs-du batch DIR -- QUERY -- QUERY (see --help)" };
             if a.keep { save(&s.tree(), &default_cache(&s.root)); }
             let note = format!("\"scanned\":{{\"reason\":\"{why}\",\"scan_ms\":{}}},", s.elapsed.as_millis());
             return (Loaded::Mem(Box::new(s)), note, "live");
@@ -509,24 +514,43 @@ fn loose(a: &Args, p: &[u8], snapshots: i32) -> query::Part {
     }
 }
 
-fn cmd_query(a: &Args) -> i32 {
+/// The paths of a query, with no path two times. `base`: the directory for relative paths
+/// (None = the current directory).
+fn query_paths(a: &Args, base: Option<&[u8]>) -> Vec<Vec<u8>> {
     let mut paths: Vec<Vec<u8>> = Vec::new();
-    for p in a.pos.iter().map(|s| canon(s)) { if !paths.contains(&p) { paths.push(p); } }
+    for s in &a.pos {
+        let p = match base { Some(b) if !s.starts_with('/') => canon(&format!("{}/{s}", show(b))), _ => canon(s) };
+        if !paths.contains(&p) { paths.push(p); }
+    }
     if a.cmd == "explain" && paths.is_empty() { usage("explain needs a PATH"); }
     if a.cmd != "explain" && paths.len() > 1 { usage(&format!("{} takes one PATH", a.cmd)); }
+    paths
+}
+
+fn cmd_query(a: &Args) -> i32 {
+    let paths = query_paths(a, None);
     let many = paths.len() > 1;
     let path: Option<Vec<u8>> = if many { Some(common_dir(&paths)) } else { paths.first().cloned() };
     // One file needs no scan, if no cache has it.
     if let Some(p) = path.as_deref().filter(|p| a.cmd == "explain" && !many && !is_dir(p)) {
         if a.no_cache || (a.cache.is_none() && find_cache(Some(p), None).is_err()) {
             let l = query::live(p).unwrap_or_else(|e| fail(&e));
-            emit(&query::explain_live(p, &l, -1).unwrap_or_else(|e| fail(&e)));
+            emit(&query::explain_live(p, &l, -1, false).unwrap_or_else(|e| fail(&e)));
             return 0;
         }
     }
     let (loaded, note, source) = load(a, path.as_deref());
-    let t = loaded.tree();
-    let out = if many {
+    let out = answer(a, &loaded.tree(), &paths, source);
+    // The note goes after "schema", before the result.
+    const HEAD: &str = "{\"schema\":1,";
+    emit(&match out.strip_prefix(HEAD) { Some(rest) if !note.is_empty() => format!("{HEAD}{note}{rest}"), _ => out });
+    0
+}
+
+/// The result of one top, tree or explain on a scan.
+fn answer(a: &Args, t: &Tree, paths: &[Vec<u8>], source: &str) -> String {
+    let path = paths.first().map(|p| &p[..]);
+    if paths.len() > 1 {
         let found: Vec<Option<u32>> = paths.iter().map(|p| t.find(p)).collect();
         let parts: Vec<query::Part> = paths.iter().enumerate().map(|(k, p)| {
             // A path below another path of the set is counted in that path.
@@ -537,10 +561,10 @@ fn cmd_query(a: &Args) -> i32 {
                 (None, None) => loose(a, p, t.hdr.snapshots),
             }
         }).collect();
-        query::explain_set(&t, &paths, &parts, source)
+        query::explain_set(t, paths, &parts, source)
     } else {
-        match (path.as_deref().map_or(Some(0), |p| t.find(p)), path.as_deref()) {
-            (Some(i), p) => run_query(a, &t, i, p, source),
+        match (path.map_or(Some(0), |p| t.find(p)), path) {
+            (Some(i), p) => run_query(a, t, i, p, source),
             // Not in the scan: a small directory (folded into its parent), a small file, or a new item.
             (None, Some(p)) => {
                 let l = query::live(p).unwrap_or_else(|e| fail(&e));
@@ -549,17 +573,39 @@ fn cmd_query(a: &Args) -> i32 {
                     let s = run_scan(p.to_vec(), a, Some(t.hdr.snapshots));
                     run_query(a, &s.tree(), 0, None, "live")
                 } else if a.cmd == "explain" {
-                    query::explain_live(p, &l, t.hdr.snapshots).unwrap_or_else(|e| fail(&e))
+                    query::explain_live(p, &l, t.hdr.snapshots, true).unwrap_or_else(|e| fail(&e))
                 } else {
                     fail(&format!("{} is a file. Use explain for one file.", show(p)))
                 }
             }
             (None, None) => unreachable!(),
         }
-    };
-    // The note goes after "schema", before the result.
-    const HEAD: &str = "{\"schema\":1,";
-    emit(&match out.strip_prefix(HEAD) { Some(rest) if !note.is_empty() => format!("{HEAD}{note}{rest}"), _ => out });
+    }
+}
+
+/// `batch DIR -- QUERY -- QUERY ...`: one scan of DIR answers all the queries. With no kept
+/// scan, each single query makes its own scan; a batch makes one.
+fn cmd_batch(argv: Vec<String>) -> i32 {
+    let mut parts = argv.split(|x| x == "--");
+    let a = parse_args(parts.next().unwrap_or_default().to_vec());
+    let queries: Vec<Args> = parts.map(|q| parse_args(q.to_vec())).collect();
+    const FORM: &str = "Form: apfs-du batch DIR -- top . -n 5 -- explain a b -- tree sub --depth 1";
+    let [dir] = &a.pos[..] else { usage(&format!("batch needs one DIR. {FORM}")) };
+    if queries.is_empty() { usage(&format!("batch needs one query or more after DIR, each after --. {FORM}")); }
+    if let Some(q) = queries.iter().find(|q| !matches!(q.cmd.as_str(), "top" | "tree" | "explain")) { usage(&format!("batch takes top, tree and explain, not '{}'. {FORM}", q.cmd)); }
+    let root = canon(dir);
+    if !is_dir(&root) { fail(&format!("{} is not a directory", show(&root))); }
+    let (loaded, note, source) = load(&a, Some(&root));
+    let t = loaded.tree();
+    let results: Vec<String> = queries.iter().map(|q| {
+        // A relative path of a query is relative to DIR.
+        let mut paths = query_paths(q, Some(&root));
+        if paths.is_empty() { paths.push(root.clone()); }
+        if let Some(p) = paths.iter().find(|p| !(p[..] == root[..] || (p.starts_with(&root) && p.get(root.len()) == Some(&b'/')))) { fail(&format!("{} is not below {}. All paths of a batch must be in its DIR", show(p), show(&root))); }
+        answer(q, &t, &paths, source)
+    }).collect();
+    let scan_ms = if note.contains("scan_ms") { (t.hdr.elapsed_us / 1000).to_string() } else { "null".into() };
+    emit(&format!("{{\"schema\":1,{note}\"command\":\"batch\",\"scan_root\":{},\"scan_age_s\":{},\"scan_ms\":{scan_ms},\"results\":[\n{}\n]}}", esc(&show(t.root)), query::age(&t), results.join(",\n")));
     0
 }
 
@@ -613,6 +659,14 @@ fn cmd_volume(a: &Args) -> i32 {
     let t = m.as_ref().and_then(|m| m.tree().ok());
     let target = path.unwrap_or_else(|| t.as_ref().map(|t| t.root.to_vec()).unwrap_or_else(|| DATA.as_bytes().to_vec()));
     let vol = sys::volume_info(&target).unwrap_or_else(|| fail("cannot read volume data"));
+    // No kept scan of the volume root: a small volume is quick to scan now, for the gap.
+    let rooted = t.as_ref().is_some_and(|t| t.hdr.flags & tree::HEADER_VOLUME_ROOT != 0);
+    if !rooted && a.cache.is_none() && !is_big_volume(vol.mount.as_bytes()) {
+        let s = run_scan(vol.mount.clone().into_bytes(), a, None);
+        let body = query::volume_json(Some(&s.tree()), &s.vol, s.snapshots);
+        emit(&format!("{{\"schema\":1,\"scanned\":{{\"reason\":\"no kept scan of the volume root. No file was written\",\"scan_ms\":{}}},\"command\":\"volume\",{}", s.elapsed.as_millis(), &body[1..]));
+        return if s.out.unscanned.is_empty() { 0 } else { 3 };
+    }
     let snaps = sys::snapshot_count(&vol.mount);
     let body = query::volume_json(t.as_ref(), &vol, snaps);
     emit(&format!("{{\"schema\":1,\"command\":\"volume\",{}", &body[1..]));
@@ -621,7 +675,12 @@ fn cmd_volume(a: &Args) -> i32 {
 
 fn main() {
     pick_format();
-    let a = parse_args();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|c| c == "batch") {
+        delete_caches(cache_ttl());
+        std::process::exit(cmd_batch(argv));
+    }
+    let a = parse_args(argv);
     // Kept scans that are too old are deleted by each run.
     delete_caches(cache_ttl());
     let code = match a.cmd.as_str() {

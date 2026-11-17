@@ -243,7 +243,7 @@ fn help_is_present_and_small() {
     for w in ["scan", "top", "tree", "explain", "diff", "volume", "reclaimable", "Exit codes"] {
         assert!(text.contains(w), "help has no '{w}'");
     }
-    assert!(text.len() < 7000, "help must stay small for agents: {}", text.len());
+    assert!(text.len() < 8000, "help must stay small for agents: {}", text.len());
 }
 
 #[test]
@@ -858,4 +858,87 @@ fn a_kept_scan_is_not_read_from_or_written_to_a_shared_directory() {
     let (code, v) = run_env(&["scan", &dir, "--keep"], &[("CWD", caches)]);
     assert!(code == 1 && v["error"].as_str().unwrap().contains("--cache FILE"), "{v}");
     assert_eq!(std::fs::read_dir(caches).unwrap().count(), 0);
+}
+
+/// An empty directory to run in: no kept scan is there.
+fn empty_cwd(name: &str) -> String {
+    let d = format!("{}/target/{name}", env!("CARGO_MANIFEST_DIR"));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn explain_of_one_large_file_with_no_scan_does_not_blame_a_small_file() {
+    scan();
+    let cwd = empty_cwd("r3-live");
+    let (code, v) = run_env(&["explain", &format!("{ROOT}/xclone/dirA/x.bin")], &[("CWD", &cwd)]);
+    let notes = strs(&v["notes"]);
+    assert!(code == 0 && v["source"] == "live", "{v}");
+    assert!(!notes.contains("small file") && notes.contains(&format!("apfs-du explain {ROOT}/xclone/dirA")), "{notes}");
+    // The partners are not known, so the shared bytes are not known: not 0.
+    assert!(v["shared_outside"].is_null() && n(&v, "reclaimable_max") == 8 * MB, "{v}");
+    // The example in the note for shared bytes was wrong for a partner in a different directory.
+    let v = explain("xclone/dirA");
+    assert!(!strs(&v["notes"]).contains("same directory"), "{v}");
+}
+
+#[test]
+fn a_set_counts_a_file_that_is_a_hard_link_and_a_clone_one_time() {
+    let dir = format!("{}/target/hcfx", env!("CARGO_MANIFEST_DIR"));
+    let cache = format!("{}/target/hcfx.cache", env!("CARGO_MANIFEST_DIR"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |n: &str| format!("{dir}/{n}");
+    std::fs::write(p("a.bin"), vec![5u8; 2 << 20]).unwrap();
+    std::fs::hard_link(p("a.bin"), p("a-link.bin")).unwrap();
+    assert!(Command::new("cp").args(["-c", &p("a.bin"), &p("copy.bin")]).status().unwrap().success());
+    run(&["scan", &dir, "--cache", &cache]);
+    let (_, d) = run(&["explain", &dir, "--cache", &cache]);
+    let (_, v) = run(&["explain", &p("a.bin"), &p("a-link.bin"), &p("copy.bin"), "--cache", &cache]);
+    // du counts the hard-linked file one time and the clone one time: 4 MB.
+    assert_eq!(n(&d, "allocated"), 4 << 20, "{d}");
+    assert_eq!(n(&v["together"], "allocated"), 4 << 20, "{v}");
+    assert_eq!(n(&v["together"], "reclaimable"), 2 << 20, "{v}");
+}
+
+#[test]
+fn volume_gives_the_gap_with_no_kept_scan_or_tells_how_to_get_it() {
+    vol_scan();
+    let cwd = empty_cwd("r3-volume");
+    // A small volume is quick to scan: the gap is there.
+    let (code, v) = run_env(&["volume", VOL], &[("CWD", &cwd)]);
+    assert!(code == 0 && v["reconcile"]["gap_pct"].is_number() && v["scanned"].is_object(), "{v}");
+    assert!(v["reconcile"]["gap_causes"].as_str().unwrap().starts_with("possible causes"), "{v}");
+    // A large volume is not scanned: the result tells what to run.
+    let (code, v) = run_env(&["volume", VOL], &[("CWD", &cwd), ("APFS_DU_BIG_VOLUME", "0")]);
+    assert!(code == 0 && v["reconcile"].is_null() && v["reconcile_hint"].as_str().unwrap().contains(&format!("apfs-du scan {VOL} --keep")), "{v}");
+    assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0);
+}
+
+#[test]
+fn batch_answers_many_questions_with_one_scan_and_no_file() {
+    scan();
+    let cwd = empty_cwd("r3-batch");
+    let (code, v) = run_env(&["batch", ROOT, "--", "top", ".", "-n", "3", "--", "explain", "xclone/dirA", "xclone/dirB", "--", "tree", &format!("{ROOT}/plain"), "--depth", "1"], &[("CWD", &cwd)]);
+    assert_eq!(code, 0, "{v}");
+    let r = v["results"].as_array().unwrap_or_else(|| panic!("{v}"));
+    assert!(v["command"] == "batch" && v["scan_root"] == ROOT && v["scan_ms"].is_u64() && r.len() == 3, "{v}");
+    assert!(r[0]["command"] == "top" && r[0]["items"].as_array().unwrap().len() == 3 && r[0]["base"] == ROOT, "{v}");
+    assert_eq!(n(&r[1]["together"], "reclaimable"), 10 * MB, "{v}");
+    assert!(r[2]["command"] == "tree" && r[2]["path"] == format!("{ROOT}/plain"), "{v}");
+    assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0, "a file was written");
+    // A path outside the scanned directory is an error, not a second scan.
+    let (code, v) = run_env(&["batch", &format!("{ROOT}/plain"), "--", "top", &format!("{ROOT}/clones")], &[("CWD", &cwd)]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("not below"), "{v}");
+    let (code, _) = run_env(&["batch", ROOT], &[("CWD", &cwd)]);
+    assert_eq!(code, 2);
+    let (code, _) = run_env(&["batch", ROOT, "--", "scan", ROOT], &[("CWD", &cwd)]);
+    assert_eq!(code, 2);
+    // Text: each answer, one after the other.
+    let out = Command::new(BIN).args(["batch", ROOT, "--text", "--", "top", ".", "-n", "2", "--", "explain", "xclone/dirA", "xclone/dirB"]).current_dir(&cwd).output().unwrap();
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(t.contains("RECLAIMABLE") && t.contains("Deleted together"), "{t}");
+    let help = String::from_utf8_lossy(&Command::new(BIN).arg("--help").output().unwrap().stdout).to_string();
+    assert!(help.contains("batch DIR --"), "{help}");
 }

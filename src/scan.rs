@@ -15,7 +15,7 @@
 //! - A set of pure clones (identical extents) is one owner with N members. One member is mapped.
 //! - A hard-linked file is one owner with N names.
 use crate::sys::{self, Entry, ExtentReader};
-use crate::tree::{Node, Unread, SHARE_HARD, SHARE_MISSING, SHARE_SOFT, F_CLONE, F_COMPRESSED, F_DATALESS, F_DIR, F_FILE, F_HARDLINK, F_OTHER_VOLUME, F_SPARSE, F_UNREADABLE};
+use crate::tree::{Node, Unread, SHARE_ALLOC, SHARE_HARD, SHARE_MISSING, SHARE_SOFT, F_CLONE, F_COMPRESSED, F_DATALESS, F_DIR, F_FILE, F_HARDLINK, F_OTHER_VOLUME, F_SPARSE, F_UNREADABLE};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -590,8 +590,16 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
             if o.kind == Kind::Hard { r.alloc += alloc; r.logical += logical; }
             if w.cnt[d as usize] >= o.expected { r.reclaim += certain; r.uncertain += bytes - certain; } else { r.shared_out += bytes; }
         }
+        // A hard-linked file that has all its bytes for itself: one group tells the bytes that
+        // its names free together, and the bytes that `allocated` counts for each name.
+        let plain_hard = o.kind == Kind::Hard && bytes == alloc;
         if bytes > 0 && o.count > 1 {
-            groups.push((anchors.len() as u32, o.count, if o.count < o.expected { SHARE_MISSING } else { 0 } | if o.kind == Kind::Hard { SHARE_HARD } else { 0 }, bytes));
+            groups.push((anchors.len() as u32, o.count, if o.count < o.expected { SHARE_MISSING } else { 0 } | if plain_hard { SHARE_HARD } else { 0 }, bytes));
+            anchors.extend(ms.iter().map(|m| anchor(m, o.kind)));
+        }
+        // A hard-linked file that is also a clone: a second group, for `allocated` only.
+        if o.kind == Kind::Hard && !plain_hard && alloc > 0 && o.count > 1 {
+            groups.push((anchors.len() as u32, o.count, SHARE_ALLOC, alloc));
             anchors.extend(ms.iter().map(|m| anchor(m, o.kind)));
         }
     }

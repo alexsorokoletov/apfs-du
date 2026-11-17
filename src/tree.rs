@@ -43,6 +43,11 @@ pub const SHARE_SOFT: u32 = 1;
 pub const SHARE_MISSING: u32 = 2;
 /// Share group: the names of one hard-linked file. `allocated` counts the file for each name.
 pub const SHARE_HARD: u32 = 4;
+/// Share group: the bytes are the allocated size of one hard-linked file, for the sum of
+/// `allocated` only. They are not bytes that the group frees (the file is also a clone).
+pub const SHARE_ALLOC: u32 = 8;
+/// A group with one of these flags does not free its bytes when its nodes are deleted.
+pub const SHARE_NOT_FREE: u32 = SHARE_MISSING | SHARE_SOFT | SHARE_ALLOC;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -164,8 +169,8 @@ impl<'a> Tree<'a> {
 }
 
 /// Version 2 added the share groups. A version 1 cache has none, so a set query on it gave 0.
-/// Version 3 added SHARE_HARD and the clone flag of a hard-linked file.
-const VERSION: u32 = 3;
+/// Version 3 added SHARE_HARD and the clone flag of a hard-linked file. Version 4: SHARE_ALLOC.
+const VERSION: u32 = 4;
 
 pub fn new_header() -> Header { let mut h: Header = unsafe { std::mem::zeroed() }; h.magic = MAGIC; h.version = VERSION; h }
 

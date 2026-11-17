@@ -72,7 +72,7 @@ tool marks the `reclaimable` value of that node as an estimate.
 
 ## 4. Agent surface
 
-- Sub-commands: `scan`, `top`, `tree`, `explain <path>...`, `diff`, `volume`.
+- Sub-commands: `scan`, `top`, `tree`, `explain <path>...`, `batch`, `dupes`, `diff`, `volume`, `clean`.
 - JSON output with a schema version. The order of the output is deterministic.
 - Output format (amendment 8): JSON for an agent or a pipe, text for a person in a terminal.
 - Limits that control output size: top-N, depth, minimum size.
@@ -105,7 +105,7 @@ tool marks the `reclaimable` value of that node as an estimate.
 ### 5.4 SSD
 
 - The tool reads metadata only. It never reads file contents. The one exception is the
-  `dupes` command (amendment 18), which the caller must name.
+  `dupes` command (amendment 19), which the caller must name.
 - There is no sort by disk order, because an SSD has no seek penalty.
 - The scan writes nothing. The tool writes one cache file only if the caller gives `--keep`
   (amendment 17). The default run has zero writes.
@@ -289,7 +289,20 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     This replaces the automatic cache of amendments 11 and 12. Costs: without `--keep`, each
     query on a large directory is a new scan; a kept scan in a directory that the caller does
     not visit again stays until the caller deletes it; the caller must not commit the file.
-18. `dupes DIR`: files with equal content that do not share blocks. DUPES.md gives the design,
+18. Changes after the third round of tests with agents (REPORT.md section 8).
+    - `batch DIR -- QUERY -- QUERY ...`: one scan of DIR answers many `top`, `tree` and
+      `explain` queries. Relative paths are relative to DIR; a path outside DIR is an error.
+      The result is `{"command":"batch","results":[...]}` with the usual result of each query.
+      Reason: with no kept scan, each single query makes its own scan.
+    - `explain FILE` with no scan, for a file that can share blocks: the note says that one
+      file alone does not show its partners, and `shared_outside` is null (it was 0, with a
+      note about a small file).
+    - A file that is a hard link and also a clone: a set counts its allocated bytes one time
+      (share group flag `SHARE_ALLOC`; cache version 4).
+    - `volume` with no kept scan of the volume root: a small volume is scanned now, in memory,
+      for the gap. For a large volume the result has `reconcile_hint`.
+    - `gap_causes` gives possible causes, not a fact.
+19. `dupes DIR`: files with equal content that do not share blocks. DUPES.md gives the design,
     the costs and the tests. It is the only command that reads file contents. The reads are
     staged (size, 128 KiB of edges, 1 MiB of samples, and the full file only with `--confirm`),
     limited by `--max-read` (default 2 GB), not kept in the file cache of the system, and

@@ -31,6 +31,7 @@ apfs-du explain ~/Library/Caches
 apfs-du explain build-a build-b   # the bytes that the two free when both are deleted
 apfs-du diff                   # what changed between the last two kept scans
 apfs-du dupes ~/Downloads      # files with equal content that are real copies (reads file contents)
+apfs-du batch ~/proj -- top . -n 5 -- explain a b -- tree src   # many questions, one scan, no file
 apfs-du clean                  # delete the kept scans in the current directory
 apfs-du volume                 # container, snapshots, and the gap the scan cannot explain
 apfs-du --help                 # the full interface; sufficient for an agent
@@ -63,7 +64,7 @@ full volume.
 ```
 ./scripts/make-fixtures.sh     # APFS disk image with clone, hard-link, sparse, compressed cases (no sudo)
 cargo test --test dupes        # 7 tests for files with equal content
-cargo test --test fixtures     # 48 tests; expected numbers come from the fixture definition and from du
+cargo test --test fixtures     # 52 tests; expected numbers come from the fixture definition and from du
 cargo test --test delete       # predicts the reclaim, deletes, compares with the real free-space change
 ./scripts/bench.sh DIR         # compare with du, GNU du, dust, dua
 ```

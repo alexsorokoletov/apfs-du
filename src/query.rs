@@ -96,7 +96,7 @@ fn shared_between(t: &Tree, dirs: &[u32]) -> HashMap<u32, u64> {
     let mut sum: HashMap<u32, u64> = dirs.iter().map(|&d| (d, 0)).collect();
     if sum.is_empty() { return sum; }
     for (flags, bytes, nodes) in t.groups() {
-        if flags & (SHARE_MISSING | SHARE_SOFT) != 0 { continue; }
+        if flags & SHARE_NOT_FREE != 0 { continue; }
         // The lowest directory above all the nodes. A parent has a smaller ID than its children.
         let mut a = nodes[0];
         for &n in &nodes[1..] {
@@ -191,7 +191,7 @@ pub fn top(t: &Tree, base: u32, n: usize, m: Metric, files_only: bool) -> String
     let between = shared_between(t, &rest_dirs);
     for x in keyed.iter_mut().filter(|x| x.1.rest) {
         // In the files view the rest row stands for the full tree below the base.
-        x.1.shared = if files_only { t.groups().filter(|g| g.0 & (SHARE_MISSING | SHARE_SOFT) == 0 && g.2.iter().all(|&i| below(t, base, i))).map(|g| g.1).sum::<u64>().min(x.1.reclaim) } else { between[&x.1.node] };
+        x.1.shared = if files_only { t.groups().filter(|g| g.0 & SHARE_NOT_FREE == 0 && g.2.iter().all(|&i| below(t, base, i))).map(|g| g.1).sum::<u64>().min(x.1.reclaim) } else { between[&x.1.node] };
     }
     let rows: Vec<String> = keyed.iter().map(|x| item_json(t, &x.1, base)).collect();
     let mut notes: Vec<&str> = Vec::new();
@@ -288,7 +288,7 @@ struct About { reclaim: u64, uncertain: u64, shared_out: u64, alloc: u64, logica
 fn notes(a: &About, more: Vec<String>) -> String {
     let mut v: Vec<String> = Vec::new();
     if a.flags & F_HARDLINK != 0 && a.links > 1 { v.push(format!("This is one name of a file with {} hard links. The blocks become free when all the names are deleted.", a.links)); }
-    if a.shared_out > 0 { v.push(format!("{} bytes are also used by clones or hard links that are not below this path (a file in the same directory is such a case). They stay in use until those are deleted too.", a.shared_out)); }
+    if a.shared_out > 0 { v.push(format!("{} bytes are also used by clones or hard links that are not below this path. They stay in use until those are deleted too.", a.shared_out)); }
     if a.uncertain > 0 {
         let why = if a.whole { "Small files that can share blocks were not mapped. Run scan with --exact for an exact value." } else { "Some files can share blocks with files outside the scanned directory. Scan the full volume for an exact value." };
         v.push(format!("The delete frees between {} and {} bytes. {why}", a.reclaim, a.reclaim + a.uncertain));
@@ -346,7 +346,8 @@ pub fn shares(t: &Tree, set: &[u32]) -> Shares {
         homes.sort_unstable();
         homes.dedup();
         let many = homes.len() > 1;
-        if flags & SHARE_HARD != 0 { s.hard_dup += bytes * (homes.len() as u64 - 1); }
+        if flags & (SHARE_HARD | SHARE_ALLOC) != 0 { s.hard_dup += bytes * (homes.len() as u64 - 1); }
+        if flags & SHARE_ALLOC != 0 { continue; }
         if flags & SHARE_MISSING != 0 { s.missing = true; }
         // All owners in one node of the set: the bytes are in the value of that node already.
         if outside.is_empty() && many && flags & SHARE_MISSING == 0 { if flags & SHARE_SOFT != 0 { s.add_soft += bytes; } else { s.add += bytes; } }
@@ -379,7 +380,7 @@ const GROUP_PATHS: usize = 4;
 /// `,"shared_inside":[...]`: the groups of items below directory `d` that share blocks only
 /// with each other. Largest first.
 fn inside_json(t: &Tree, d: u32) -> String {
-    let mut g: Vec<(u64, u32, &[u32])> = t.groups().filter(|(f, _, nodes)| f & SHARE_MISSING == 0 && nodes.iter().all(|&x| below(t, d, x))).map(|(f, b, nodes)| (b, f, nodes)).collect();
+    let mut g: Vec<(u64, u32, &[u32])> = t.groups().filter(|(f, _, nodes)| f & (SHARE_MISSING | SHARE_ALLOC) == 0 && nodes.iter().all(|&x| below(t, d, x))).map(|(f, b, nodes)| (b, f, nodes)).collect();
     if g.is_empty() { return String::new(); }
     g.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(b.2)));
     let rows: Vec<String> = g.iter().take(GROUPS).map(|&(bytes, flags, nodes)| {
@@ -416,15 +417,22 @@ pub fn live_sizes(l: &Live) -> (u64, u64, u64) {
 }
 
 /// Explains one file that is not in the cache (smaller than the --min-file size, or new).
-pub fn explain_live(path: &[u8], l: &Live, snapshots: i32) -> Result<String, String> {
+/// `in_scan`: a scan covers the path, but has no record for the file.
+pub fn explain_live(path: &[u8], l: &Live, snapshots: i32, in_scan: bool) -> Result<String, String> {
     if l.is_dir { return Err("this directory is not in the scan; run scan again".into()); }
     let hard = l.flags & F_HARDLINK != 0;
     let share = l.flags & F_CLONE != 0;
     let (reclaim, max, shared) = live_sizes(l);
     let mut more = Vec::new();
-    if share && !hard { more.push("This file can share blocks with other files. A scan has no record for one small file (see --min-file), so its partners are not known. The value of its directory includes it.".to_string()); }
+    if share && !hard {
+        let dir = String::from_utf8_lossy(&path[..path.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1)]).into_owned();
+        more.push(if in_scan { "This file can share blocks with other files. A scan has no record for one small file (see --min-file), so its partners are not known. The value of its directory includes it.".to_string() }
+            else { format!("This file can share blocks with other files (clones). One file alone does not tell which, so the value is a range and shared_outside is not known. For the partners, ask for a directory that holds them: apfs-du explain {dir}") });
+    }
+    // Shared bytes of a clone are known only with its partners.
+    let shared_json = if share && !hard { "null".to_string() } else { shared.to_string() };
     let a = About { reclaim, uncertain: 0, shared_out: shared, alloc: l.alloc, logical: l.total, flags: l.flags, links: l.nlink, snapshots, whole: true, frees_now: if share || hard { None } else { Some(l.private) } };
-    Ok(format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"file\",\"source\":\"live\",\"reclaimable\":{reclaim},\"reclaimable_max\":{max},\"allocated\":{},\"logical\":{},\"shared_outside\":{shared},\"files\":1,\"exact\":{}{}{},\"notes\":{}}}",
+    Ok(format!("{{\"schema\":1,\"command\":\"explain\",\"path\":{},\"kind\":\"file\",\"source\":\"live\",\"reclaimable\":{reclaim},\"reclaimable_max\":{max},\"allocated\":{},\"logical\":{},\"shared_outside\":{shared_json},\"files\":1,\"exact\":{}{}{},\"notes\":{}}}",
         esc(&String::from_utf8_lossy(path)), l.alloc, l.total, reclaim == max, flags_json(l.flags), live_json(l), notes(&a, more)))
 }
 
@@ -554,10 +562,14 @@ pub fn volume_json(t: Option<&Tree>, live: &sys::VolInfo, snapshots: Option<i32>
             let gap: i64 = if used < lo { used as i64 - lo as i64 } else if used > hi { (used - hi) as i64 } else { 0 };
             let pct = if used > 0 { gap as f64 * 100.0 / used as f64 } else { 0.0 };
             s += &format!(",\"reconcile\":{{\"volume_used_at_scan\":{used},\"scanned_min\":{lo},\"scanned_max\":{hi},\"gap\":{gap},\"gap_pct\":{pct:.2},\"unscanned\":{},\"gap_causes\":\"{}\"}}", t.unscanned.len(),
-                if gap >= 0 { "snapshots, purgeable data, file system metadata, unscanned paths" } else if t.hdr.flags & HEADER_EXACT != 0 { "the scan counted more than the volume uses: files changed during the scan" } else { "the scan counted more than the volume uses: files changed during the scan, or small clone files that were not mapped (scan with --exact)" });
+                if gap >= 0 { "possible causes: snapshots, purgeable data, file system metadata, unscanned paths" } else if t.hdr.flags & HEADER_EXACT != 0 { "possible causes (the scan counted more than the volume uses): files changed during the scan, or the volume counts its blocks in a different way" } else { "possible causes (the scan counted more than the volume uses): files changed during the scan, or small clone files that were not mapped (scan with --exact)" });
         } else {
             s += ",\"reconcile\":null";
         }
+    }
+    if !s.contains("\"reconcile\":{") {
+        if t.is_none() { s += ",\"reconcile\":null"; }
+        s += &format!(",\"reconcile_hint\":{}", esc(&format!("The gap needs a scan of the volume root. Run: apfs-du scan {} --keep  (its result has the gap; volume then reads the kept scan)", live.mount)));
     }
     s + "}"
 }
