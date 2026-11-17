@@ -1,0 +1,117 @@
+# `dupes`: design proposal
+
+Status: proposal, not built (2026-11-17).
+
+Copyright © 2026 Alex Sorokoletov. All rights reserved.
+
+## 1. Goal
+
+Find files with equal content that do not share blocks, and tell how many bytes come back
+if all copies but one are deleted (or replaced by clones).
+
+`dupes` is the only command that reads file contents. SPEC.md section 5.4 ("the tool never
+reads file contents") stays true for all other commands. The caller must name the command;
+no other command starts it.
+
+## 2. Rules for reads
+
+Reads do not wear an SSD: wear comes from writes (program and erase cycles). The costs of
+reads are time, energy, load on other programs, and the file cache of the system. The
+design limits each one.
+
+| Cost | Limit |
+|---|---|
+| Bytes read | Staged: the cheap stages remove most candidates. A budget (`--max-read`, default 2G) stops the run; the result says what was not checked. |
+| File cache of the system | `F_NOCACHE` on each file: the data that `dupes` reads does not push the data of other programs out of memory. |
+| Load on other programs | Utility priority and throttled I/O (`setiopolicy_np`, `IOPOL_THROTTLE`). One reader thread by default. |
+| Repeat runs | A hash is kept with the file ID, size and change time. A file that did not change is not read again. |
+| Writes | One small file of hashes (40 bytes for each hashed file). No other write. |
+| Memory | 40 bytes for each candidate, one 1 MiB buffer for each thread. |
+
+## 3. Algorithm
+
+```
+dupes(DIR, min_size = 10M, max_read = 2G, confirm = false):
+
+  # Stage 0: candidates. Metadata only.
+  files = records of the scan cache below DIR (or one walk, if there is no fresh scan)
+  keep regular files with logical size >= min_size
+  drop dataless (cloud) files: a read would download them
+  group by logical size; drop groups of one
+
+  # Stage 1: blocks that are shared already. No content read.
+  in each group: files with the same file ID (hard links) or the same
+                 physical extents (clones) count as one file
+
+  # Stage 2: edges. 128 KiB for each file.
+  key = hash(first 64 KiB + last 64 KiB)
+  split each group by key; drop groups of one
+
+  # Stage 3: samples. 1 MiB for each file.
+  key = hash(16 blocks of 64 KiB at fixed offsets spread over the file)
+  split each group by key; drop groups of one
+  -> result "probable"
+
+  # Stage 4: proof. Only with --confirm. Reads the full file.
+  key = hash(full content), streamed
+  split each group by key; drop groups of one
+  -> result "confirmed"
+
+  each stage stops when the read budget is used; groups not checked are reported as such
+  output: groups, largest wasted bytes first; wasted = allocated * (copies - 1)
+```
+
+Sparse files: holes are skipped with `SEEK_DATA`, so a hole costs no read.
+
+Hash: BLAKE3, 128 bits kept. Two different files with the same 128-bit hash are not a
+practical risk.
+
+## 4. Cost
+
+n = files walked, c = candidates after stage 1, d = bytes of files that are real duplicates.
+
+| Stage | Time | Bytes read |
+|---|---|---|
+| 0, 1 | O(n) walk (0 with a scan cache), O(c log c) sort | 0 |
+| 2 | O(c) | c × 128 KiB |
+| 3 | O(c) | at most c × 1 MiB |
+| 4 (`--confirm`) | O(d) | about d: only files that passed stage 3 |
+
+Space: O(c).
+
+Measured on a 5.6M-entry volume (counts from a scan cache, minimum size 10 MB): 5,299 files,
+786 candidates. Stage 2 reads 0.1 GB, stage 3 at most 0.8 GB. A full read of all candidates
+would be 39.5 GB; the staged design reads that much only if all candidates are real
+duplicates and the caller gives `--confirm` and a larger budget.
+
+## 5. Output (JSON)
+
+```
+{"schema":1,"command":"dupes","path":"...","min_size":10485760,
+ "read_bytes":912345678,"read_budget":2147483648,"complete":true,
+ "wasted":123456789,
+ "groups":[{"size":104857600,"copies":3,"wasted":209715200,"certainty":"probable",
+            "paths":["...","...","..."]}],
+ "not_checked":{"groups":0,"bytes":0},
+ "notes":["probable: the size and 17 samples are equal. --confirm reads the full files."]}
+```
+
+## 6. Limits
+
+- `probable` can be wrong for two files that differ only between the samples (for example
+  two disk images with one changed block). `--confirm` removes this risk.
+- Files below `--min-file` of the scan have no record: with a minimum size below that value,
+  `dupes` walks the directory again.
+- The tool stays read-only. It reports duplicates; it does not replace them with clones.
+
+## 7. Tests (written first)
+
+| Case | Pass condition |
+|---|---|
+| Two equal 12 MB files, not clones | One group, `wasted` = 12 MB |
+| A file and its clone | Not a group (stage 1) |
+| Same size, different content | Not a group; read bytes ≤ 128 KiB for each file |
+| Same size, same edges, one changed block in the middle | `probable` without `--confirm`; no group with `--confirm` |
+| Budget of 1 MiB | `complete: false`, `not_checked` is not empty |
+| Second run, no change | `read_bytes` = 0 |
+| `fs_usage` during a run | No write other than the hash file |
