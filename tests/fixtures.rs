@@ -17,6 +17,12 @@ fn run(args: &[&str]) -> (i32, Value) {
     (out.status.code().unwrap_or(-1), v)
 }
 
+fn run_env(args: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
+    let out = Command::new(BIN).args(args).envs(env.iter().copied()).output().expect("run binary");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    (out.status.code().unwrap_or(-1), serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}")))
+}
+
 fn scan() -> &'static Value {
     static S: OnceLock<Value> = OnceLock::new();
     S.get_or_init(|| {
@@ -415,6 +421,7 @@ fn an_old_cache_is_scanned_again() {
 fn an_old_scan_of_a_full_volume_gives_a_warning_and_no_new_scan() {
     vol_scan();
     std::thread::sleep(std::time::Duration::from_millis(1100));
+    let run = |args: &[&str]| run_env(args, &[("APFS_DU_BIG_VOLUME", "0")]);
     let (_, v) = run(&["top", VOL, "--cache", VCACHE, "--max-age", "0"]);
     assert!(v["rescanned"].is_null() && v["stale"]["age_s"].as_u64().unwrap() >= 1, "{v}");
     assert_eq!(v["command"], "top");
@@ -448,10 +455,13 @@ fn a_query_with_no_scan_scans_the_path_first() {
     let _ = std::fs::remove_dir_all(caches);
     let (code, v) = q(&["explain", &format!("{dir}/sub/big.bin")]);
     assert!(code == 0 && n(&v, "allocated") >= 2 << 20, "{v}");
-    // A full volume is never scanned by a query.
-    let (code, v) = q(&["top", VOL]);
+    // A large full volume is never scanned by a query. (The limit 0 makes each volume large.)
+    let (code, v) = run_env(&["top", VOL], &[("APFS_DU_CACHE_DIR", caches), ("APFS_DU_BIG_VOLUME", "0")]);
     assert!(code == 1 && v["error"].as_str().unwrap().contains("apfs-du scan"), "{v}");
     assert!(!std::path::Path::new(caches).exists() || std::fs::read_dir(caches).unwrap().count() == 0);
+    // A small full volume (a disk image, a USB stick) is quick: the query scans it.
+    let (code, v) = q(&["top", VOL]);
+    assert!(code == 0 && v["scanned"].is_object() && v["scan_root"] == VOL, "{v}");
 }
 
 #[test]
@@ -608,8 +618,10 @@ fn no_cache_on_a_query_scans_now_and_writes_nothing() {
     assert!(code == 0 && n(&v["together"], "reclaimable") == 10 * MB && v["source"] == "live", "{v}");
     let (code, v) = q(&["explain", &format!("{ROOT}/plain/big.bin"), "--no-cache"]);
     assert!(code == 0 && n(&v, "reclaimable") == 12 * MB, "{v}");
-    let (code, _) = q(&["tree", VOL, "--no-cache"]);
+    let (code, _) = run_env(&["tree", VOL, "--no-cache"], &[("APFS_DU_CACHE_DIR", caches), ("APFS_DU_BIG_VOLUME", "0")]);
     assert_eq!(code, 1);
+    let (code, v) = q(&["tree", VOL, "--no-cache"]);
+    assert!(code == 0 && v["scan_root"] == VOL, "{v}");
     assert!(!std::path::Path::new(caches).exists(), "a cache directory was made");
 }
 
@@ -623,4 +635,92 @@ fn a_cache_of_an_older_version_is_not_used() {
     std::fs::write(old, b).unwrap();
     let (code, v) = run(&["explain", &format!("{ROOT}/xclone/dirA"), &format!("{ROOT}/xclone/dirB"), "--cache", old]);
     assert!(code == 1 && v["error"].as_str().unwrap().contains("run scan again"), "{v}");
+}
+
+#[test]
+fn a_fresh_scan_of_more_of_the_disk_wins_over_a_scan_of_a_part() {
+    // Agents scanned a subdirectory after the volume. The small scan then hid the partners
+    // outside it, and the values became ranges.
+    vol_scan();
+    let caches = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wide-caches");
+    let _ = std::fs::remove_dir_all(caches);
+    let q = |args: &[&str]| run_env(args, &[("APFS_DU_CACHE_DIR", caches)]).1;
+    let sub = format!("{VOL}/root/hardlinks/sub");
+    q(&["scan", VOL]);
+    q(&["scan", &sub]);
+    let v = q(&["explain", &sub]);
+    assert!(v["scan_root"] == VOL && v["shared_with"].as_array().is_some_and(|p| p.len() == 3), "{v}");
+    // No scan is fresh: the scan of the part is the one to make again.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let v = run_env(&["explain", &sub, "--max-age", "0"], &[("APFS_DU_CACHE_DIR", caches), ("APFS_DU_BIG_VOLUME", "0")]).1;
+    assert!(v["scan_root"] == sub.as_str() && v["rescanned"].is_object(), "{v}");
+}
+
+#[test]
+fn explain_of_a_directory_names_the_groups_inside_it() {
+    let v = explain("xclone");
+    let g = v["shared_inside"].as_array().unwrap_or_else(|| panic!("no shared_inside: {v}"));
+    assert_eq!(g.len(), 1, "{v}");
+    assert_eq!(n(&g[0], "bytes"), 8 * MB);
+    // The order is the order of the scan result (largest directory first).
+    assert_eq!(g[0]["paths"], serde_json::json!([format!("{ROOT}/xclone/dirB/x.bin"), format!("{ROOT}/xclone/dirA/x.bin")]));
+    // Eleven clones: the count, and the first paths only.
+    let v = explain("clones");
+    let g = &v["shared_inside"][0];
+    assert!(n(g, "bytes") == 64 * MB && n(g, "items") == 11 && g["paths"].as_array().unwrap().len() == 4, "{v}");
+    let v = explain("hardlinks");
+    assert!(n(&v["shared_inside"][0], "items") == 4 && n(&v["shared_inside"][0], "bytes") == 8 * MB, "{v}");
+    assert!(strs(&v["notes"]).contains("shared_inside"), "{v}");
+    // Nothing shared inside; a group with an owner outside the directory is not "inside".
+    assert!(explain("plain").get("shared_inside").is_none());
+    assert!(explain("hardlinks/sub").get("shared_inside").is_none());
+    assert!(explain("clones/base.bin").get("shared_inside").is_none());
+}
+
+#[test]
+fn a_set_counts_a_hard_linked_file_one_time_and_flags_agree() {
+    scan();
+    let v = together(&["hardlinks/h.bin", "hardlinks/h2.bin"], CACHE, ROOT);
+    assert_eq!(n(&v["together"], "allocated"), 8 * MB, "{v}");
+    let v = together(&["hardlinks/h.bin", "hardlinks/sub", "plain/big.bin"], CACHE, ROOT);
+    assert_eq!(n(&v["together"], "allocated"), 20 * MB, "{v}");
+    // The same flags from the scan, from a set, and from a live read.
+    let one = explain("hardlinks/h.bin");
+    let (_, live) = run(&["explain", &format!("{ROOT}/hardlinks/h.bin"), "--no-cache"]);
+    assert!(one["flags"] == serde_json::json!(["hard_link"]) && live["flags"] == one["flags"] && v["items"][0]["flags"] == one["flags"], "{one} {live} {v}");
+}
+
+#[test]
+fn notes_in_text_give_sizes_in_the_units_of_the_text() {
+    scan();
+    let out = Command::new(BIN).args(["explain", &format!("{ROOT}/xclone/dirA"), "--cache", CACHE, "--text"]).output().unwrap();
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(t.contains("Note: 8.4 MB are also used") && !t.contains("8388608"), "{t}");
+}
+
+#[test]
+fn a_negative_gap_does_not_suggest_exact_when_the_scan_was_exact() {
+    scan();
+    let (plain, exact) = (concat!(env!("CARGO_MANIFEST_DIR"), "/target/gap-plain.cache"), concat!(env!("CARGO_MANIFEST_DIR"), "/target/gap-exact.cache"));
+    for (cache, opt) in [(plain, None), (exact, Some("--exact"))] {
+        let mut args = vec!["scan", VOL, "--cache", cache];
+        args.extend(opt);
+        run(&args);
+        // Make the volume look smaller than the scan: the field vol_used is at byte 88.
+        let mut b = std::fs::read(cache).unwrap();
+        b[88..96].copy_from_slice(&MB.to_le_bytes());
+        std::fs::write(cache, b).unwrap();
+    }
+    let causes = |cache: &str| run(&["volume", VOL, "--cache", cache]).1["reconcile"]["gap_causes"].as_str().unwrap().to_string();
+    assert!(causes(plain).contains("--exact"), "{}", causes(plain));
+    assert!(!causes(exact).contains("--exact") && causes(exact).contains("changed during the scan"), "{}", causes(exact));
+}
+
+#[test]
+fn help_explains_the_scan_counters() {
+    let out = Command::new(BIN).arg("--help").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for w in ["full_clones", "part_clones", "not_mapped", "shared_inside", "500,000"] { assert!(text.contains(w), "help has no '{w}'"); }
+    let v = scan();
+    for k in ["full_clones", "part_clones", "hard_link_names", "part_clones_not_mapped"] { assert!(v["sharing"][k].is_u64(), "no sharing.{k}: {v}"); }
 }

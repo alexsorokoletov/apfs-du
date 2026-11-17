@@ -58,7 +58,7 @@ full volume.
 
 ```
 ./scripts/make-fixtures.sh     # APFS disk image with clone, hard-link, sparse, compressed cases (no sudo)
-cargo test --test fixtures     # 22 tests; expected numbers come from the fixture definition and from du
+cargo test --test fixtures     # 44 tests; expected numbers come from the fixture definition and from du
 cargo test --test delete       # predicts the reclaim, deletes, compares with the real free-space change
 ./scripts/bench.sh DIR         # compare with du, GNU du, dust, dua
 ```
@@ -95,13 +95,19 @@ Force one with `--json`, `--text`, `--format json|text` or `APFS_DU_FORMAT`.
 scan the path again first and say so. `--max-age 5m`, `--max-age 0` or `--max-age never` change
 the limit. A scan of a full volume is not started again automatically: you get a warning with
 the age.
-If no scan covers the path, a query scans it first. A query never starts a scan of a full
-volume: run `apfs-du scan /` for that. `scan` has no default path.
+If no scan covers the path, a query scans it first. A query never starts a scan of a large full
+volume (more than 500,000 files; `APFS_DU_BIG_VOLUME` sets another limit): run `apfs-du scan /`
+for that. A small volume (a disk image, a USB stick) is scanned as a directory is. `scan` has
+no default path.
+If fresh scans overlap, the scan with the widest root answers, because it knows more partners
+of shared blocks. If no scan is fresh, the scan with the most specific root is made again.
 `--no-cache` on a query reads and writes no cache: it scans the path and answers from memory.
 
 ## Shared blocks
 
 `explain PATH` lists the items that use the same blocks (`shared_with`). `explain PATH1 PATH2 ...`
-gives the bytes that the set frees when all of it is deleted (`together`). The cache holds one
+gives the bytes that the set frees when all of it is deleted (`together`). `explain DIR` also
+lists the groups of items below DIR that share blocks with each other (`shared_inside`): a group
+frees its bytes when all its items are deleted. The cache holds one
 record for each group of items that share blocks; a full disk with 500,000 clone files adds a
 few megabytes.

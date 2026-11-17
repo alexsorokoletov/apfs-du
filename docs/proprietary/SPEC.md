@@ -1,6 +1,6 @@
 # apfs-du specification
 
-Version: 0.4 (2026-11-16). Status: implemented; see REPORT.md for measured results.
+Version: 0.5 (2026-11-16). Status: implemented; see REPORT.md for measured results.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -243,3 +243,21 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     no record (small file, small directory) is counted with its own value from a live read.
     All paths must be in one scan; the tool does not start a scan for a set. The delete test
     (V2) checks two sets against the real change of free space.
+16. Changes after the second round of tests with agents (REPORT.md section 8).
+    - Large volume. A query starts no scan of a full volume with more than 500,000 files
+      (`APFS_DU_BIG_VOLUME` sets another limit). A smaller volume is scanned as a directory
+      is: first scan, scan again when old, and `--no-cache`. This replaces "never a full
+      volume" in amendments 11, 12 and 13.
+    - Cache choice. Of the scans that cover the path and are not older than `--max-age`, the
+      scan with the widest root answers: it knows more partners, so more values are exact.
+      If no scan is fresh, the scan with the most specific root is used (and made again).
+    - `explain DIR` gives `shared_inside`: the 5 largest groups of items below DIR that share
+      blocks only with each other, each with its bytes, the number of items, and 4 paths.
+    - A set counts the allocated bytes of a hard-linked file one time (share groups have a
+      flag for hard links). The `clone` flag of a hard-linked file is the same from a scan and
+      from a live read: set only if the file is also a clone.
+    - Text output gives the sizes in notes in the units of the text.
+    - Scan counters have new names: `full_clones`, `part_clones`, `part_clones_not_mapped`.
+      `--help` explains them.
+    - A negative gap does not suggest `--exact` when the scan used `--exact`.
+    - The cache format is version 3. A cache of an older version is not used.

@@ -15,7 +15,7 @@
 //! - A set of pure clones (identical extents) is one owner with N members. One member is mapped.
 //! - A hard-linked file is one owner with N names.
 use crate::sys::{self, Entry, ExtentReader};
-use crate::tree::{Node, Unread, SHARE_MISSING, SHARE_SOFT, F_CLONE, F_COMPRESSED, F_DATALESS, F_DIR, F_FILE, F_HARDLINK, F_OTHER_VOLUME, F_SPARSE, F_UNREADABLE};
+use crate::tree::{Node, Unread, SHARE_HARD, SHARE_MISSING, SHARE_SOFT, F_CLONE, F_COMPRESSED, F_DATALESS, F_DIR, F_FILE, F_HARDLINK, F_OTHER_VOLUME, F_SPARSE, F_UNREADABLE};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -328,6 +328,7 @@ fn file(e: &Entry, dir: u32, dirfd: i32, ctx: &Ctx, l: &mut Local, me: &mut Raw)
     let (mut n_reclaim, mut n_uncertain, mut n_shared) = (e.alloc, 0, 0);
     if hard {
         flags |= F_HARDLINK;
+        if can_share && e.refcnt > 1 { flags |= F_CLONE; }
         l.st.hard_link_names += 1;
         let key = e.fileid | HARD_KEY;
         if can_share && big && !l.mapped.contains(&key) && l.map(dirfd, e, key, false).is_some() { l.mapped.insert(key); }
@@ -590,7 +591,7 @@ fn build(mut raw: Table, mut locals: Vec<Local>, count: usize, opt: &Options) ->
             if w.cnt[d as usize] >= o.expected { r.reclaim += certain; r.uncertain += bytes - certain; } else { r.shared_out += bytes; }
         }
         if bytes > 0 && o.count > 1 {
-            groups.push((anchors.len() as u32, o.count, if o.count < o.expected { SHARE_MISSING } else { 0 }, bytes));
+            groups.push((anchors.len() as u32, o.count, if o.count < o.expected { SHARE_MISSING } else { 0 } | if o.kind == Kind::Hard { SHARE_HARD } else { 0 }, bytes));
             anchors.extend(ms.iter().map(|m| anchor(m, o.kind)));
         }
     }

@@ -137,7 +137,8 @@ pub fn errno_text(e: i32) -> String {
 }
 
 #[derive(Default, Clone)]
-pub struct VolInfo { pub mount: String, pub size: u64, pub free: u64, pub used: u64 }
+pub struct VolInfo { pub mount: String, pub size: u64, pub free: u64, pub used: u64, /// Files and directories on the volume.
+    pub files: u64 }
 
 /// Container size and free bytes (statfs) and bytes used by the volume of `path`.
 pub fn volume_info(path: &[u8]) -> Option<VolInfo> {
@@ -150,7 +151,7 @@ pub fn volume_info(path: &[u8]) -> Option<VolInfo> {
     let m = CString::new(mount.as_bytes()).ok()?;
     let r = unsafe { getattrlist(m.as_ptr(), &al, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
     let used = if r == 0 { rd64(&buf, 4) } else { 0 };
-    Some(VolInfo { mount, size: st.f_blocks * st.f_bsize as u64, free: st.f_bfree * st.f_bsize as u64, used })
+    Some(VolInfo { mount, size: st.f_blocks * st.f_bsize as u64, free: st.f_bfree * st.f_bsize as u64, used, files: st.f_files.saturating_sub(st.f_ffree) })
 }
 
 /// Number of APFS snapshots of the volume, from `diskutil` (no root). None if not known.

@@ -16,6 +16,9 @@ const DATA: &str = "/System/Volumes/Data";
 const MAP_MIN: u64 = 128 * 1024;
 /// A query scans again when the cache is older than this number of seconds.
 const MAX_AGE: u64 = 60;
+/// A query does not start a scan of a full volume with more files than this (about 2 seconds
+/// of scan). APFS_DU_BIG_VOLUME sets another limit.
+const BIG_VOLUME: u64 = 500_000;
 
 const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk.
 It never changes or deletes your files. It writes only its own cache file.
@@ -54,6 +57,8 @@ OUTPUT
   flags        clone, hard_link, sparse, compressed, dataless, unscanned, other_volume.
   exact        false = the value is a range from reclaimable to reclaimable_max.
   shared_with  explain: the items that use the same blocks, with the shared bytes.
+  shared_inside  explain DIR: groups of items below DIR that share blocks with each
+               other. A group frees its bytes when all its items are deleted.
   live         explain FILE, read now: frees_now (bytes free at once; snapshots can hold
                the others), links (hard-link names), clones (files with these blocks,
                this file included; 1 = no clone).
@@ -62,6 +67,11 @@ OUTPUT
   scan_root, scan_age_s  The scan that gave the answer.
   volume       snapshots: null = the count cannot be read. volume_used is read now;
                reconcile.volume_used_at_scan was read when the scan ran.
+  sharing      scan: files that can share blocks. full_clones: all blocks are shared
+               with a clone. part_clones: some blocks are shared. hard_link_names.
+               part_clones_not_mapped: part clones below 128K, not opened; their
+               bytes are the range (--exact opens them). full_volume: DIR is a
+               volume root, so all partners are in the scan.
 
 OPTIONS
   -n N             Item limit (top: 10, tree: 10 for each directory, diff: 10).
@@ -72,6 +82,7 @@ OPTIONS
   --cache FILE     Cache file to write or read. Default: ~/Library/Caches/apfs-du/.
                    APFS_DU_CACHE_DIR sets another directory.
   --no-cache       Read and write no cache: scan PATH now and answer from memory.
+                   Not for a full volume with more than 500,000 files.
   --max-age AGE    top, tree, explain: the oldest cache to use (default 60s).
                    Examples: 30s, 5m, 1h. 0 = scan again each time. never = any age.
   --min-file SIZE  Files smaller than this are summed, not listed (default 1M).
@@ -85,7 +96,9 @@ NOTES
   top, tree and explain read the cache of the last scan that covers PATH.
   If no scan covers PATH, they scan PATH first ("scanned" in the result).
   If the cache is older than --max-age, they scan again first ("rescanned").
-  They never start a scan of a full volume: an old one gives "stale" with the age.
+  If fresh scans overlap, the one with the widest root answers (see scan_root).
+  They never start a scan of a full volume with more than 500,000 files: an old
+  scan of one gives "stale" with the age.
   "partial": true means some paths were not read (see "unscanned"). Give the terminal
   Full Disk Access to read them.
   A scan of a directory cannot see partners of clones outside it, so it can give a
@@ -206,7 +219,11 @@ fn parse_args() -> Args {
 }
 
 fn is_dir(p: &[u8]) -> bool { Path::new(std::ffi::OsStr::from_bytes(p)).is_dir() }
-fn is_volume_root(p: &[u8]) -> bool { sys::volume_info(p).is_none_or(|v| v.mount.as_bytes() == p) }
+/// A full volume that is too large for a scan that the caller did not ask for.
+fn is_big_volume(p: &[u8]) -> bool {
+    let limit = std::env::var("APFS_DU_BIG_VOLUME").ok().and_then(|x| x.parse().ok()).unwrap_or(BIG_VOLUME);
+    sys::volume_info(p).is_none_or(|v| v.mount.as_bytes() == p && v.files > limit)
+}
 fn show(p: &[u8]) -> std::borrow::Cow<'_, str> { String::from_utf8_lossy(p) }
 
 /// Absolute path with symlinks resolved. "/" becomes the Data volume.
@@ -249,9 +266,13 @@ fn default_cache(root: &[u8]) -> PathBuf {
     cache_dir().join(format!("{h:016x}.cache"))
 }
 
-/// Finds the cache that covers `path` (the most specific root; then the newest).
-fn find_cache(path: Option<&[u8]>) -> Result<PathBuf, String> {
-    let mut best: Option<((usize, u64), PathBuf)> = None;
+/// Finds the cache that covers `path`.
+/// `fresh`: a cache that is not older than this many seconds wins, and of those the one with
+/// the widest root: it knows more partners of shared blocks, so more values are exact.
+/// If no cache is fresh (or `fresh` is None): the most specific root, which is the quickest to
+/// scan again; then the newest.
+fn find_cache(path: Option<&[u8]>, fresh: Option<u64>) -> Result<PathBuf, String> {
+    let mut best: Option<((bool, usize, u64), PathBuf)> = None;
     // A scan stops at mount points. A cache of another volume does not hold this path.
     let mount = path.and_then(sys::volume_info).map(|v| v.mount);
     if let Ok(rd) = std::fs::read_dir(cache_dir()) {
@@ -262,8 +283,12 @@ fn find_cache(path: Option<&[u8]>) -> Result<PathBuf, String> {
             let Ok(t) = m.tree() else { continue };
             let rank = match path {
                 Some(q) if !t.covers(q) || mount.as_ref().is_some_and(|m| m.as_bytes() != t.mount) => continue,
-                Some(_) => (if t.root == DATA.as_bytes() { 0 } else { t.root.len() }, t.hdr.scanned_at),
-                None => (0, t.hdr.scanned_at),
+                Some(_) => {
+                    let len = if t.root == DATA.as_bytes() { 0 } else { t.root.len() };
+                    let wide = fresh.is_some_and(|max| query::age(&t) <= max);
+                    (wide, if wide { usize::MAX - len } else { len }, t.hdr.scanned_at)
+                }
+                None => (false, 0, t.hdr.scanned_at),
             };
             if best.as_ref().map_or(true, |b| rank > b.0) { best = Some((rank, p)); }
         }
@@ -338,8 +363,8 @@ fn cmd_scan(a: &Args) -> i32 {
         let path = a.cache.clone().unwrap_or_else(|| default_cache(&s.root));
         if a.cache.is_none() { secure_cache_dir(&cache_dir()).unwrap_or_else(|e| fail(&e)); }
         let len = save(&t, &path);
-        // A query does not scan a full volume again: that scan is long and loads the machine.
-        let fresh = match a.max_age { Some(max) if s.hdr.flags & tree::HEADER_VOLUME_ROOT == 0 => max.to_string(), _ => "null".into() };
+        // A query does not scan a large full volume again: that scan is long and loads the machine.
+        let fresh = match a.max_age { Some(max) if !is_big_volume(&s.root) => max.to_string(), _ => "null".into() };
         cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh}}}", esc(&path.to_string_lossy()));
     }
     let secs = s.elapsed.as_secs_f64().max(1e-9);
@@ -348,7 +373,7 @@ fn cmd_scan(a: &Args) -> i32 {
         format!("{{\"path\":{},\"kind\":\"{}\",\"reclaimable\":{}}}", esc(&String::from_utf8_lossy(t.name(c))), query::kind(n), n.reclaim)
     }).collect();
     let partial = !s.out.unscanned.is_empty();
-    emit(&format!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"clone_files\":{},\"changed_clone_files\":{},\"hard_link_names\":{},\"extents_read\":{},\"small_files_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{},\"entries_per_sec\":{},\"backoffs\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
+    emit(&format!("{{\"schema\":1,\"command\":\"scan\",\"root\":{{\"path\":{},{}}},\n\"full_volume\":{},\"partial\":{partial},\"unscanned\":{},\n\"skipped\":{{\"other_volumes\":{},\"dataless_dirs\":{}}},\n\"sharing\":{{\"full_clones\":{},\"part_clones\":{},\"hard_link_names\":{},\"extents_read\":{},\"part_clones_not_mapped\":{},\"files_not_readable\":{}}},\n\"scan\":{{\"entries\":{},\"dirs\":{},\"elapsed_ms\":{},\"threads\":{},\"entries_per_sec\":{},\"backoffs\":{}}},\n\"cache\":{cache_json},\n\"volume\":{},\n\"top\":[{}]}}",
         esc(&String::from_utf8_lossy(&s.root)), query::full_sizes(&t.nodes[0]), s.hdr.flags & tree::HEADER_VOLUME_ROOT != 0, query::unscanned_json(&t, 10),
         st.skipped_other, st.skipped_dataless, st.clone_files, st.changed_clone_files, st.hard_link_names, st.extents, st.small_not_mapped, st.unmapped_files,
         st.entries, st.dirs, s.elapsed.as_millis(), s.threads, (st.entries as f64 / secs) as u64, st.backoffs,
@@ -390,11 +415,11 @@ fn common_dir(paths: &[Vec<u8>]) -> Vec<u8> {
 /// ("scanned", "rescanned" or "stale"), and the source name.
 /// `auto`: scan the path if no cache covers it.
 fn load(a: &Args, path: Option<&[u8]>, auto: bool) -> (Loaded, String, &'static str) {
-    let no_volume = |p: &[u8]| -> ! { fail(&format!("{} is a full volume. A query does not start a scan of a full volume. Run: apfs-du scan {}", show(p), show(p))) };
+    let no_volume = |p: &[u8]| -> ! { fail(&format!("{} is a large full volume. A query does not start a scan of it (minutes, loads the machine). Run: apfs-du scan {}", show(p), show(p))) };
     if a.no_cache {
         let p = path.unwrap_or_else(|| usage("--no-cache needs a PATH to scan"));
         if !is_dir(p) { fail(&format!("{} is a file. Use explain for one file.", show(p))); }
-        if is_volume_root(p) { no_volume(p); }
+        if is_big_volume(p) { no_volume(p); }
         let s = run_scan(p.to_vec(), a, None);
         let note = format!("\"scanned\":{{\"reason\":\"--no-cache: no cache was read or written\",\"scan_ms\":{}}},", s.elapsed.as_millis());
         return (Loaded::Mem(Box::new(s)), note, "live");
@@ -402,10 +427,10 @@ fn load(a: &Args, path: Option<&[u8]>, auto: bool) -> (Loaded, String, &'static 
     let mut note = String::new();
     let cpath = match &a.cache {
         Some(c) => c.clone(),
-        None => find_cache(path).unwrap_or_else(|e| match path {
+        None => find_cache(path, Some(a.max_age.unwrap_or(u64::MAX))).unwrap_or_else(|e| match path {
             // No scan covers the path: scan it now. Not a full volume: that scan is long and
             // loads the machine, so the caller must ask for it.
-            Some(p) if is_dir(p) && is_volume_root(p) => no_volume(p),
+            Some(p) if is_dir(p) && is_big_volume(p) => no_volume(p),
             Some(p) if is_dir(p) && auto => {
                 let s = run_scan(p.to_vec(), a, None);
                 let c = default_cache(&s.root);
@@ -423,10 +448,10 @@ fn load(a: &Args, path: Option<&[u8]>, auto: bool) -> (Loaded, String, &'static 
     // names is used as it is, unless the caller also gives --max-age.
     let old = { let t = m.tree().unwrap_or_else(|e| fail(&e)); (query::age(&t), t.root.to_vec(), t.hdr) };
     if let Some(max) = a.max_age.filter(|&max| old.0 > max && (a.cache.is_none() || a.max_age_set)) {
-        if old.2.flags & tree::HEADER_VOLUME_ROOT != 0 {
+        if old.2.flags & tree::HEADER_VOLUME_ROOT != 0 && is_big_volume(&old.1) {
             // The hint names a path. A bare "scan" must never read as "scan the full disk".
             let dir = match path { Some(p) if p != &old.1[..] && is_dir(p) => show(p).into_owned(), _ => "DIR".into() };
-            let hint = format!("This is a scan of a full volume. A query does not start it again. For new values of one directory: apfs-du scan {dir}  For the full volume (minutes, loads the machine): apfs-du scan {}", show(&old.1));
+            let hint = format!("This is a scan of a large full volume. A query does not start it again. For new values of one directory: apfs-du scan {dir}  For the full volume (minutes, loads the machine): apfs-du scan {}", show(&old.1));
             note = format!("\"stale\":{{\"age_s\":{},\"max_age_s\":{max},\"hint\":{}}},", old.0, esc(&hint));
         } else if is_dir(&old.1) {
             let again = Args { min_file: old.2.min_file, exact: old.2.flags & tree::HEADER_EXACT != 0, ..a.clone() };
@@ -462,7 +487,7 @@ fn cmd_query(a: &Args) -> i32 {
     let path: Option<Vec<u8>> = if many { Some(common_dir(&paths)) } else { paths.first().cloned() };
     // One file needs no scan, if no cache has it.
     if let Some(p) = path.as_deref().filter(|p| a.cmd == "explain" && !many && !is_dir(p)) {
-        if a.no_cache || (a.cache.is_none() && find_cache(Some(p)).is_err()) {
+        if a.no_cache || (a.cache.is_none() && find_cache(Some(p), None).is_err()) {
             let l = query::live(p).unwrap_or_else(|e| fail(&e));
             emit(&query::explain_live(p, &l, -1).unwrap_or_else(|e| fail(&e)));
             return 0;
@@ -512,7 +537,7 @@ fn cmd_diff(a: &Args) -> i32 {
         2 => (PathBuf::from(&a.pos[0]), PathBuf::from(&a.pos[1])),
         0 | 1 => {
             let p = a.pos.first().map(|s| canon(s));
-            let cur = match &a.cache { Some(c) => c.clone(), None => find_cache(p.as_deref()).unwrap_or_else(|e| fail(&e)) };
+            let cur = match &a.cache { Some(c) => c.clone(), None => find_cache(p.as_deref(), None).unwrap_or_else(|e| fail(&e)) };
             let prev = cur.with_extension("prev");
             if !prev.exists() { fail("there is only one scan of this path. Run scan again later, then diff."); }
             (prev, cur)
@@ -527,7 +552,7 @@ fn cmd_diff(a: &Args) -> i32 {
 
 fn cmd_volume(a: &Args) -> i32 {
     let path = a.pos.first().map(|s| canon(s));
-    let cache = match &a.cache { Some(c) => Some(c.clone()), None => find_cache(path.as_deref()).ok() };
+    let cache = match &a.cache { Some(c) => Some(c.clone()), None => find_cache(path.as_deref(), None).ok() };
     let m = cache.and_then(|c| Mapped::open(&c).ok());
     let t = m.as_ref().and_then(|m| m.tree().ok());
     let target = path.unwrap_or_else(|| t.as_ref().map(|t| t.root.to_vec()).unwrap_or_else(|| DATA.as_bytes().to_vec()));

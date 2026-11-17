@@ -42,6 +42,8 @@ pub const HEADER_EXACT: u32 = 2;
 pub const SHARE_SOFT: u32 = 1;
 /// Share group: some owners of the blocks are not in the scan.
 pub const SHARE_MISSING: u32 = 2;
+/// Share group: the names of one hard-linked file. `allocated` counts the file for each name.
+pub const SHARE_HARD: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -163,7 +165,8 @@ impl<'a> Tree<'a> {
 }
 
 /// Version 2 added the share groups. A version 1 cache has none, so a set query on it gave 0.
-const VERSION: u32 = 2;
+/// Version 3 added SHARE_HARD and the clone flag of a hard-linked file.
+const VERSION: u32 = 3;
 
 pub fn new_header() -> Header { let mut h: Header = unsafe { std::mem::zeroed() }; h.magic = MAGIC; h.version = VERSION; h }
 

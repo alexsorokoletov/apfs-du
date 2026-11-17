@@ -199,6 +199,33 @@ Findings, and what changed (SPEC.md amendments 13 to 15):
   that did not add up to the total, with no reason. Now each case has a note.
 - Fields with no description in the help (`flags`, `live`, `other`, `rest`) are described.
 
+Second round (version 0.1.22, the same questions):
+
+| | Codex | opencode, DeepSeek model |
+|---|---|---|
+| Correct answers | 6 of 6 | 6 of 6 |
+| Commands for each question | 4 to 18 | 14 to 38 |
+| Time for each question | 35 to 132 s | 99 to 486 s |
+
+The agents used `explain A B` and `shared_with`, but the number of commands did not go down.
+The causes, and what changed (SPEC.md amendment 16):
+
+- Codex gave `--no-cache` to each command. The test disk is a full volume, and a query
+  refused to scan a full volume, so Codex scanned each directory. Now only a volume with more
+  than 500,000 files is refused.
+- A scan of a subdirectory hid a fresh scan of the volume. The partners outside the
+  subdirectory were lost and the values became ranges. Now the widest fresh scan answers.
+- Caches of round 1 were still there and had no share data: `explain A B` answered
+  "0 bytes, exact". The cache format has a version check for this now.
+- `explain DIR` gave the bytes that its items share with each other, but not the items. Now
+  it lists the groups (`shared_inside`).
+- Smaller points: allocated bytes of a set with hard links, the `clone` flag of a hard link,
+  raw bytes in the notes of the text output, scan counters with no description, and a hint
+  for `--exact` after a scan with `--exact`.
+
+Not changed: one name for `other` and `rest`, and a finder for files with equal content (it
+must read file contents, which section 5.4 of the specification does not permit).
+
 Two defects in the size model were found when the test disk was made, before the agents ran:
 a hard-linked file that is also a clone was counted two times, and a cache of one volume
 answered for a volume mounted below it. Both have tests.

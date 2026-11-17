@@ -66,8 +66,25 @@ fn top(v: &Value, out: &mut String) {
     notes(v, out);
 }
 
+/// "8388608 bytes" -> "8.4 MB", and "between 0 and 8388608 bytes" -> "between 0 B and 8.4 MB".
+fn units(note: &str) -> String {
+    let w: Vec<&str> = note.split(' ').collect();
+    let num = |k: usize| w.get(k).and_then(|x| x.parse::<u64>().ok());
+    let unit = |k: usize| w.get(k).is_some_and(|x| x.starts_with("bytes"));
+    let mut t: Vec<String> = Vec::with_capacity(w.len());
+    let mut k = 0;
+    while k < w.len() {
+        match num(k) {
+            Some(b) if unit(k + 1) => { t.push(format!("{}{}", size(b), &w[k + 1][5..])); k += 2; }
+            Some(b) if w.get(k + 1) == Some(&"and") && num(k + 2).is_some() && unit(k + 3) => { t.push(size(b)); k += 1; }
+            _ => { t.push(w[k].to_string()); k += 1; }
+        }
+    }
+    t.join(" ")
+}
+
 fn notes(v: &Value, out: &mut String) {
-    for x in v["notes"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { let _ = writeln!(out, "Note: {x}"); }
+    for x in v["notes"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { let _ = writeln!(out, "Note: {}", units(x)); }
 }
 
 fn tree_rows(v: &Value, name: &str, depth: usize, out: &mut String) {
@@ -162,6 +179,15 @@ fn explain(v: &Value, out: &mut String) {
     if src == "cache" { let _ = writeln!(out, "Source          cache, scan is {} old", age(n(v, "scan_age_s"))); }
     else if !src.is_empty() { let _ = writeln!(out, "Source          {src}"); }
     shared_with(v, out);
+    if let Some(g) = v["shared_inside"].as_array() {
+        out.push_str("Groups inside that share blocks (a group frees its bytes when all its items are deleted):\n");
+        for it in g {
+            let p: Vec<&str> = it["paths"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+            let more = n(it, "items").saturating_sub(p.len() as u64);
+            let _ = writeln!(out, "{:>11}  {}{}", size(n(it, "bytes")), p.join(", "), if more > 0 { format!(", and {} more", count(more)) } else { String::new() });
+        }
+        if n(v, "shared_inside_more") > 0 { let _ = writeln!(out, "{:>11}  and {} more", "", plural(n(v, "shared_inside_more"), "group")); }
+    }
     notes(v, out);
 }
 
