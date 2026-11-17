@@ -261,3 +261,5 @@ These points changed after the spike and the first real scans. REPORT.md gives t
       `--help` explains them.
     - A negative gap does not suggest `--exact` when the scan used `--exact`.
     - The cache format is version 3. A cache of an older version is not used.
+    - Scan memory on the full Data volume with the share groups is measured: 116.3 MB peak
+      (5.58M entries, 503,000 full clones, 2 threads, 171 s), cache 13.4 MB. V8 passes.
