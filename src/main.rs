@@ -1,5 +1,6 @@
 //! apfs-du: read-only APFS disk space analyzer for coding agents.
 //! Copyright © 2026 Alex Sorokoletov. All rights reserved.
+mod dupes;
 mod human;
 mod query;
 mod scan;
@@ -23,7 +24,7 @@ const BIG_VOLUME: u64 = 500_000;
 const CACHE_TTL: u64 = 24 * 3600;
 
 const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk.
-It never changes or deletes your files. It writes no file, unless you give --keep.
+It never changes or deletes your files. It writes no file, unless you give --keep. It reads no file contents, but for dupes.
 
 SIZES (bytes), for each file or directory:
   reclaimable      Bytes that become free if you delete the item. Use this number.
@@ -45,6 +46,11 @@ COMMANDS
                    all of it is deleted ("together").
   diff [OLD NEW]   What changed between two cache files. With no arguments: the last
                    two kept scans of the same PATH.
+  dupes DIR        Files with equal content that are real copies (not clones or hard
+                   links), and the bytes that one copy alone would save. Reads file
+                   contents: 128K, then 1M of samples for each candidate ("probable").
+                   --confirm reads the full files. --min SIZE: smallest file (10M).
+                   --max-read SIZE: read budget (2G).
   batch DIR -- QUERY -- QUERY ...
                    One scan of DIR answers many top, tree and explain queries (their
                    paths are relative to DIR). Use it for more than one question:
@@ -127,7 +133,7 @@ Exit codes: 0 success, 1 error, 2 usage error, 3 partial scan (results are valid
 "#;
 
 #[derive(Clone)]
-struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, keep: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64, max_age: Option<u64>, max_age_set: bool, given: Vec<String> }
+struct Args { cmd: String, pos: Vec<String>, n: Option<usize>, by: Metric, files: bool, depth: u32, min: u64, cache: Option<PathBuf>, no_cache: bool, keep: bool, max_read: u64, confirm: bool, min_set: bool, min_file: u64, threads: Option<usize>, background: bool, exact: bool, map_min: u64, max_age: Option<u64>, max_age_set: bool, given: Vec<String> }
 
 /// True = text for a person. False = JSON.
 static TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -183,7 +189,7 @@ fn parse_age(s: &str) -> Option<Option<u64>> {
 }
 
 fn parse_args(argv: Vec<String>) -> Args {
-    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, keep: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN, max_age: Some(MAX_AGE), max_age_set: false, given: vec![] };
+    let mut a = Args { cmd: String::new(), pos: vec![], n: None, by: Metric::Reclaim, files: false, depth: 2, min: 0, cache: None, no_cache: false, keep: false, max_read: 2 << 30, confirm: false, min_set: false, min_file: 1 << 20, threads: None, background: false, exact: false, map_min: MAP_MIN, max_age: Some(MAX_AGE), max_age_set: false, given: vec![] };
     let mut it = argv.into_iter();
     while let Some(x) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
@@ -197,7 +203,9 @@ fn parse_args(argv: Vec<String>) -> Args {
             "--format" => { val("--format"); }
             "--files" => a.files = true,
             "--depth" => a.depth = val("--depth").parse().unwrap_or_else(|_| usage("--depth needs a number")),
-            "--min" => a.min = parse_size(&val("--min")).unwrap_or_else(|| usage("--min needs a size, for example 100M")),
+            "--min" => { a.min = parse_size(&val("--min")).unwrap_or_else(|| usage("--min needs a size, for example 100M")); a.min_set = true }
+            "--max-read" => a.max_read = parse_size(&val("--max-read")).unwrap_or_else(|| usage("--max-read needs a size, for example 2G")),
+            "--confirm" => a.confirm = true,
             "--cache" => a.cache = Some(PathBuf::from(val("--cache"))),
             "--no-cache" => a.no_cache = true,
             "--keep" => a.keep = true,
@@ -218,12 +226,13 @@ fn parse_args(argv: Vec<String>) -> Args {
         "top" => &["-n", "--by", "--files", "--max-age"],
         "tree" => &["-n", "--by", "--depth", "--min", "--max-age"],
         "explain" => &["--max-age"],
+        "dupes" => &["-n", "--min", "--max-read", "--confirm", "--max-age"],
         "batch" => &["--max-age"],
         "diff" => &["-n", "--by", "--cache"],
         "volume" => &["--cache"],
         _ => &[],
     };
-    let scans = matches!(a.cmd.as_str(), "scan" | "top" | "tree" | "explain" | "batch");
+    let scans = matches!(a.cmd.as_str(), "scan" | "top" | "tree" | "explain" | "dupes" | "batch");
     for g in &a.given {
         let g = g.as_str();
         if matches!(g, "--json" | "--text" | "--format") || own.contains(&g) || (scans && SCAN.contains(&g)) { continue; }
@@ -600,6 +609,30 @@ fn cmd_batch(argv: Vec<String>) -> i32 {
     0
 }
 
+/// Files with equal content. The only command that reads file contents.
+fn cmd_dupes(a: &Args) -> i32 {
+    let [dir] = &a.pos[..] else { usage("dupes needs one DIR. Example: apfs-du dupes ~/Downloads") };
+    let path = canon(dir);
+    if !is_dir(&path) { fail(&format!("{} is not a directory", show(&path))); }
+    let min = if a.min_set { a.min } else { 10 << 20 };
+    // Each file of the minimum size must have a record in the scan.
+    let a = Args { min_file: a.min_file.min(min.max(1)), ..a.clone() };
+    let (mut loaded, mut note, _) = load(&a, Some(&path));
+    // The kept scan cannot answer: scan the directory now, in memory.
+    let why = if loaded.tree().hdr.min_file > min.max(1) { "the kept scan has no records for files this small" } else if loaded.tree().find(&path).is_none() { "the kept scan does not have this directory" } else { "" };
+    if !why.is_empty() {
+        let s = run_scan(path.clone(), &a, None);
+        note = format!("\"scanned\":{{\"reason\":\"{why}\",\"scan_ms\":{}}},", s.elapsed.as_millis());
+        loaded = Loaded::Mem(Box::new(s));
+    }
+    let t = loaded.tree();
+    // A scan of `path` has it as its root.
+    let out = dupes::dupes(&t, t.find(&path).unwrap_or(0), &dupes::Options { min, max_read: a.max_read, confirm: a.confirm, limit: a.n.unwrap_or(10).max(1) });
+    const HEAD: &str = "{\"schema\":1,";
+    emit(&match out.strip_prefix(HEAD) { Some(rest) if !note.is_empty() => format!("{HEAD}{note}{rest}"), _ => out });
+    0
+}
+
 fn cmd_diff(a: &Args) -> i32 {
     let (old, new) = match a.pos.len() {
         2 => (PathBuf::from(&a.pos[0]), PathBuf::from(&a.pos[1])),
@@ -653,6 +686,7 @@ fn main() {
         "scan" => cmd_scan(&a),
         "top" | "tree" | "explain" => cmd_query(&a),
         "diff" => cmd_diff(&a),
+        "dupes" => cmd_dupes(&a),
         "volume" => cmd_volume(&a),
         "clean" => { let (n, b) = delete_caches(0); emit(&format!("{{\"schema\":1,\"command\":\"clean\",\"deleted\":{n},\"bytes\":{b}}}")); 0 }
         "" => { print!("{HELP}"); 2 }

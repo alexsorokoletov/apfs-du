@@ -72,7 +72,7 @@ tool marks the `reclaimable` value of that node as an estimate.
 
 ## 4. Agent surface
 
-- Sub-commands: `scan`, `top`, `tree`, `explain <path>...`, `batch`, `diff`, `volume`, `clean`.
+- Sub-commands: `scan`, `top`, `tree`, `explain <path>...`, `batch`, `dupes`, `diff`, `volume`, `clean`.
 - JSON output with a schema version. The order of the output is deterministic.
 - Output format (amendment 8): JSON for an agent or a pipe, text for a person in a terminal.
 - Limits that control output size: top-N, depth, minimum size.
@@ -104,7 +104,8 @@ tool marks the `reclaimable` value of that node as an estimate.
 
 ### 5.4 SSD
 
-- The tool reads metadata only. It never reads file contents.
+- The tool reads metadata only. It never reads file contents. The one exception is the
+  `dupes` command (amendment 19), which the caller must name.
 - There is no sort by disk order, because an SSD has no seek penalty.
 - The scan writes nothing. The tool writes one cache file only if the caller gives `--keep`
   (amendment 17). The default run has zero writes.
@@ -301,3 +302,10 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     - `volume` with no kept scan of the volume root: a small volume is scanned now, in memory,
       for the gap. For a large volume the result has `reconcile_hint`.
     - `gap_causes` gives possible causes, not a fact.
+19. `dupes DIR`: files with equal content that do not share blocks. DUPES.md gives the design,
+    the costs and the tests. It is the only command that reads file contents. The reads are
+    staged (size, 128 KiB of edges, 1 MiB of samples, and the full file only with `--confirm`),
+    limited by `--max-read` (default 2 GB), not kept in the file cache of the system, and
+    throttled. Clones and hard links are not copies. The command writes no file.
+    `wasted` does not count bytes that a hard link or a clone outside DIR holds. `complete` is
+    false if a file or a directory could not be read. A resource fork is part of the content.

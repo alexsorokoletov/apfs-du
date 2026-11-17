@@ -1,6 +1,8 @@
 # `dupes`: design proposal
 
-Status: proposal, not built (2026-11-17).
+Status: built (2026-11-17), but for the store of hashes (section 2, "Repeat runs"). That
+store is a file, and the tool writes no file unless the caller gives `--keep`. It is open
+if `dupes --keep` must save the hashes.
 
 Copyright © 2026 Alex Sorokoletov. All rights reserved.
 
@@ -113,5 +115,42 @@ duplicates and the caller gives `--confirm` and a larger budget.
 | Same size, different content | Not a group; read bytes ≤ 128 KiB for each file |
 | Same size, same edges, one changed block in the middle | `probable` without `--confirm`; no group with `--confirm` |
 | Budget of 1 MiB | `complete: false`, `not_checked` is not empty |
-| Second run, no change | `read_bytes` = 0 |
+| Second run, no change | `read_bytes` = 0 (not built) |
 | `fs_usage` during a run | No write other than the hash file |
+
+## 8. Changes after the code review (2026-11-17)
+
+A review of the first version (Codex) found five defects. Each one has a test now.
+
+| Defect | Change |
+|---|---|
+| A compressed file was hashed as zeros with `--confirm` (false "confirmed") | Holes are skipped only for a file that the scan marks as sparse and not compressed |
+| `wasted` counted blocks that the copies share (a clone with one changed block) | `wasted` = blocks of all copies, less the shared blocks, less one copy |
+| With a kept scan of a parent, a path outside DIR was read and shown | The file that stands for a set of clones is one below DIR |
+| Sparse and compressed files were not candidates | The scan keeps a record for a file whose logical size reaches `--min-file` (cache version 5) |
+| A file that could not be read was dropped with no sign | `not_checked.files_not_read`, and `complete` is false |
+
+Measured (M1 Max, one thread): memory 2.4 MB peak for the test disks. The hash runs at
+1.7 GB for each second (8 GiB of holes of two sparse files in 4.9 s CPU, no I/O). The read
+buffer is 64 KiB; it grows to 1 MiB only for a full read. The scan with the new record rule
+uses the same memory and time on a real folder (5.8 MB, 1.3 s) as before.
+
+Known cost: the holes of a sparse file are hashed as zeros, which uses CPU but no I/O. To
+hash only the map of the holes is faster, but two equal files with different holes would
+then not be found.
+
+## 9. Changes after the second code review (2026-11-17)
+
+Four more defects. Each one has a test now (16 tests).
+
+| Defect | Change |
+|---|---|
+| `wasted` counted copies that have a hard link or a clone outside DIR (to delete them frees nothing) | The bytes that owners outside DIR (or outside the scan) hold are not counted. The copy that stays is the one that frees the smallest number of bytes. A note tells the reader |
+| A directory that the scan could not read gave `complete: true` | `not_checked.dirs_not_read`, and `complete` is false |
+| A file with a resource fork was rejected as changed (the scan size is data fork and resource fork together) | The data fork is hashed with its length. The resource fork is read in full with the edges |
+| A directory that is not in the kept scan gave an empty result | The directory is scanned in memory (`scanned` in the result) |
+
+Measured on the full disk (5.7M entries, from a kept scan, default options): 8,503 files of
+10 MB or more, 1,380 candidates, 1.08 GB read, 4.5 s, 2.1 MB memory footprint, 332 groups.
+The full scan with the record rule of section 8: 111 MB peak (116 MB before), cache 13.9 MB
+(13.4 MB before, with 2% more entries).

@@ -314,18 +314,24 @@ fn v5_scan_explains_the_bytes_the_volume_uses() {
 #[test]
 fn small_directory_is_folded_into_its_parent_but_still_answerable() {
     scan();
-    // "compressed" has 73,728 bytes: below the 1M limit, so it has no node in the cache.
-    let (_, v) = run(&["tree", ROOT, "--depth", "1", "-n", "50", "--cache", CACHE]);
+    // "plain/small" has 200 files of some bytes each: below the 1M limit, so it has no node
+    // in the cache.
+    let (_, v) = run(&["tree", &format!("{ROOT}/plain"), "--depth", "1", "-n", "50", "--cache", CACHE]);
     let ch = v["children"].as_array().unwrap();
-    assert!(ch.iter().all(|c| c["name"] != "compressed"));
+    assert!(ch.iter().all(|c| c["name"] != "small"));
     // Its bytes are not lost: they are in the total of the parent.
     let listed: u64 = ch.iter().map(|c| n(c, "reclaimable")).sum();
     assert_eq!(n(&v["rest"], "bytes"), n(&v, "reclaimable") - listed);
-    assert!(n(&v["rest"], "small_files") >= du_bytes("compressed"), "{v}");
+    assert!(n(&v["rest"], "small_files") >= du_bytes("plain/small"), "{v}");
     // A question about it gets a live answer.
-    let e = explain("compressed");
+    let e = explain("plain/small");
     assert_eq!(e["source"], "live");
-    assert_eq!(n(&e, "allocated"), du_bytes("compressed"));
+    assert_eq!(n(&e, "allocated"), du_bytes("plain/small"));
+    // A directory that is small on the disk, with a file that is large for a reader (8 MB of
+    // text, compressed): the file has a record, so the directory is not folded.
+    let (_, v) = run(&["tree", ROOT, "--depth", "2", "-n", "50", "--by", "logical", "--cache", CACHE]);
+    let c = v["children"].as_array().unwrap().iter().find(|c| c["name"] == "compressed").unwrap_or_else(|| panic!("{v}"));
+    assert!(c["children"][0]["name"] == "text.txt" && n(&c["children"][0], "logical") > 8_000_000, "{v}");
     let (code, t) = run(&["top", &format!("{ROOT}/plain/small"), "-n", "3", "--cache", CACHE]);
     assert_eq!(code, 0);
     assert_eq!(n(&t, "total"), du_bytes("plain/small"));
