@@ -4,7 +4,7 @@ Status: built (2026-11-17), but for the store of hashes (section 2, "Repeat runs
 store is a file, and the tool writes no file unless the caller gives `--keep`. It is open
 if `dupes --keep` must save the hashes.
 
-Copyright © 2026 Alex Sorokoletov. All rights reserved.
+Copyright © 2026 Alex Sorokoletov. MIT License.
 
 ## 1. Goal
 

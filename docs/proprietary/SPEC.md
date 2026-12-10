@@ -2,7 +2,7 @@
 
 Version: 0.7 (2026-11-17). Status: implemented; see REPORT.md for measured results.
 
-Copyright © 2026 Alex Sorokoletov. All rights reserved.
+Copyright © 2026 Alex Sorokoletov. MIT License.
 
 ## 1. Goal
 
@@ -167,13 +167,12 @@ without `sudo purge`. The report must say so.
 
 ## 8. Rules for the repository
 
-- Private repository `alexsorokoletov/apfs-du`.
+- Repository `alexsorokoletov/apfs-du`, MIT License.
 - Documents and reference material go into `docs/<license-type>/`.
 - Apple documentation is referred to by link and notes. It is not copied.
 - No output of a scan of a real disk goes into the repository, CI, or issues.
   File paths are private data. Fixtures are synthetic.
-- CI runs on push to `main` only, because macOS minutes for a private
-  repository have a 10x cost.
+- CI runs on push to `main`.
 
 ## 9. Deliverable
 

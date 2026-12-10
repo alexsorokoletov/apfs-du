@@ -1,5 +1,5 @@
 //! apfs-du: read-only APFS disk space analyzer for coding agents.
-//! Copyright © 2026 Alex Sorokoletov. All rights reserved.
+//! Copyright © 2026 Alex Sorokoletov. MIT License.
 mod dupes;
 mod human;
 mod query;

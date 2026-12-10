@@ -3,7 +3,7 @@
 Date: 2026-11-16. Machine: MacBook Pro, Apple M1 Max (8 performance + 2 efficiency cores), macOS 27.2.1,
 APFS Data volume with FileVault, 789 GB used, 2 Time Machine local snapshots.
 
-Copyright © 2026 Alex Sorokoletov. All rights reserved.
+Copyright © 2026 Alex Sorokoletov. MIT License.
 
 ## 1. Result against the specification
 

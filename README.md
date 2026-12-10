@@ -86,7 +86,7 @@ Design and costs: [docs/proprietary/DUPES.md](docs/proprietary/DUPES.md).
 - [Spike results: what the kernel returns](docs/proprietary/spike-results.md)
 - [Apple reference links](docs/apple/README.md)
 
-Copyright © 2026 Alex Sorokoletov. All rights reserved.
+Copyright © 2026 Alex Sorokoletov. [MIT License](LICENSE).
 
 ## Install and version
 
