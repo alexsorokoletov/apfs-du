@@ -1,6 +1,6 @@
 //! `dupes`: files with equal content that do not share blocks.
 //! This is the only command that reads file contents. The reads are staged, so most files
-//! are read only at their edges, and a budget limits the total (docs/proprietary/DUPES.md).
+//! are read only at their edges, and a budget limits the total (docs/design/DUPES.md).
 use crate::query::esc;
 use crate::tree::*;
 use std::collections::{HashMap, HashSet};

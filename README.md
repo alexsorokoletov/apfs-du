@@ -56,7 +56,7 @@ outside it, so it can give a range.
 A large scan loads the kernel file-system locks for all programs. The defaults are careful:
 2 threads, utility priority, and a governor that drops to 1 thread when the kernel gets slow.
 `--background` uses the efficiency cores. Read the incident note in
-[docs/proprietary/REPORT.md](docs/proprietary/REPORT.md) before you use `--threads 4` or more on a
+[docs/design/REPORT.md](docs/design/REPORT.md) before you use `--threads 4` or more on a
 full volume.
 
 ## Tests
@@ -76,14 +76,14 @@ that reads file contents. The reads are staged: the size (no read), 128 KiB of e
 then 1 MiB of samples. The result of that is "probable"; `--confirm` reads the full files.
 `--max-read` is the read budget (default 2 GB), `--min` the smallest file (default 10 MB).
 The reads bypass the file cache of the system and use throttled I/O.
-Design and costs: [docs/proprietary/DUPES.md](docs/proprietary/DUPES.md).
+Design and costs: [docs/design/DUPES.md](docs/design/DUPES.md).
 
 ## Documents
 
-- [Specification](docs/proprietary/SPEC.md)
-- [Report: measured numbers and limits](docs/proprietary/REPORT.md)
-- [`dupes`: design and costs](docs/proprietary/DUPES.md)
-- [Spike results: what the kernel returns](docs/proprietary/spike-results.md)
+- [Specification](docs/design/SPEC.md)
+- [Report: measured numbers and limits](docs/design/REPORT.md)
+- [`dupes`: design and costs](docs/design/DUPES.md)
+- [Spike results: what the kernel returns](docs/design/spike-results.md)
 - [Apple reference links](docs/apple/README.md)
 
 Copyright © 2026 Alex Sorokoletov. [MIT License](LICENSE).
