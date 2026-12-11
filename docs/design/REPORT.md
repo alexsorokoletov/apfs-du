@@ -131,8 +131,10 @@ Things that were measured and gave nothing: a larger read buffer, `openat` relat
   316,308 entries: a default `top` uses 2.4 MB as JSON and 2.5 MB as text, both near 0 s. An
   extreme query (`tree --depth 12 -n 1000`, 829 kB of JSON) uses 4.5 MB as JSON and 10.4 MB as
   text, 0.01 s. The JSON path does not parse anything. The binary grew from 571 kB to 654 kB.
-- The scan reads metadata and block addresses only. It writes one cache file (owner-only, in
-  `~/Library/Caches/apfs-du/`). `--no-cache` writes nothing.
+- The scan reads metadata and block addresses only. At the time of this report it wrote one
+  cache file (owner-only, in `~/Library/Caches/apfs-du/`), and `--no-cache` wrote nothing.
+  Note (later change): the tool now writes no file unless the caller gives `--keep`. A kept
+  scan goes into the current directory as `apfs-du-scan-<id>.cache`. See the README.
 
 ## 6. Incident: kernel panic during tests
 
