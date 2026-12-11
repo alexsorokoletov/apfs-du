@@ -31,12 +31,17 @@ pub struct Options {
     /// Files that can share blocks and are smaller than this are not opened to read their extents.
     /// Their bytes go into the range (`uncertain`). 0 = map all files (exact, slower).
     pub map_min: u64,
+    /// Stop the walk when it has read more entries than this. 0 = no limit.
+    pub max_entries: u64,
 }
 
 #[derive(Default)]
 pub struct Stats { pub entries: u64, pub dirs: u64, pub skipped_other: u32, pub skipped_dataless: u32, pub clone_files: u64, pub changed_clone_files: u64, pub hard_link_names: u64, pub extents: u64, pub unmapped_files: u64, pub small_not_mapped: u64, pub backoffs: u64 }
 
 pub struct ScanOut { pub nodes: Vec<Node>, pub names: Vec<u8>, pub unscanned: Vec<Unread>, pub share: Vec<u32>, pub stats: Stats }
+
+/// The walk read more entries than `Options::max_entries` and stopped. It has no result.
+pub struct Stopped { pub entries: u64 }
 
 const NONE: u32 = u32::MAX;
 const HARD_KEY: u64 = 1 << 63;
@@ -120,7 +125,7 @@ struct Local { tid: u16, free: Vec<u32>, names: Vec<Vec<u8>>, hard_logical: Vec<
 
 struct Queue { jobs: Vec<Job>, active: usize }
 
-struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, table: Table, locks: Vec<Mutex<()>>, min_file: u64, map_min: u64, gov: Governor }
+struct Ctx { q: Mutex<Queue>, cv: Condvar, waiting: AtomicUsize, next_id: AtomicU32, table: Table, locks: Vec<Mutex<()>>, min_file: u64, map_min: u64, gov: Governor, max_entries: u64, seen: std::sync::atomic::AtomicU64, stop: std::sync::atomic::AtomicBool }
 
 /// Keeps the scan from loading the kernel when the kernel is slow.
 /// Each worker measures its wall time for each entry. When that time is much larger than the
@@ -400,6 +405,8 @@ fn worker(ctx: &Ctx, tid: u16, background: bool) -> Local {
         let job = {
             let mut g = ctx.q.lock().unwrap();
             loop {
+                // After a stop, no job is started: the queue is emptied.
+                if ctx.stop.load(Ordering::Relaxed) { g.jobs.clear(); }
                 if let Some(j) = g.jobs.pop() { g.active += 1; break Some(j); }
                 if g.active == 0 { ctx.cv.notify_all(); break None; }
                 ctx.waiting.fetch_add(1, Ordering::Relaxed);
@@ -415,6 +422,17 @@ fn worker(ctx: &Ctx, tid: u16, background: bool) -> Local {
             win_entries += l.st.entries - e0;
             win_ns += t0.elapsed().as_nanos() as u64;
             if win_entries >= GOV_WINDOW { ctx.gov.report(win_entries, win_ns); (win_entries, win_ns) = (0, 0); }
+            if ctx.max_entries > 0 {
+                let seen = ctx.seen.fetch_add(l.st.entries - e0, Ordering::Relaxed) + (l.st.entries - e0);
+                if seen > ctx.max_entries { ctx.stop.store(true, Ordering::Relaxed); }
+            }
+            if ctx.stop.load(Ordering::Relaxed) {
+                // The walk is over the entry limit: drop all work.
+                stack.clear();
+                ctx.q.lock().unwrap().jobs.clear();
+                ctx.cv.notify_all();
+                break;
+            }
             if ctx.gov.parked(tid) && !stack.is_empty() {
                 // Give all work back before the wait.
                 let mut g = ctx.q.lock().unwrap();
@@ -438,7 +456,7 @@ fn worker(ctx: &Ctx, tid: u16, background: bool) -> Local {
     }
 }
 
-pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
+pub fn scan(root: &[u8], opt: &Options) -> Result<ScanOut, Stopped> {
     let ctx = Ctx {
         q: Mutex::new(Queue { jobs: vec![Job { id: 0, parent: NONE, path: root.to_vec(), name_len: root.len(), expect: u32::MAX }], active: 0 }),
         cv: Condvar::new(),
@@ -449,17 +467,21 @@ pub fn scan(root: &[u8], opt: &Options) -> ScanOut {
         min_file: opt.min_file,
         map_min: opt.map_min,
         gov: Governor { threads: opt.threads.clamp(1, MAX_THREADS), allowed: AtomicUsize::new(opt.threads.clamp(1, MAX_THREADS)), best_ns: std::sync::atomic::AtomicU64::new(u64::MAX), backoffs: std::sync::atomic::AtomicU64::new(0) },
+        max_entries: opt.max_entries,
+        seen: std::sync::atomic::AtomicU64::new(0),
+        stop: std::sync::atomic::AtomicBool::new(false),
     };
     let threads = opt.threads.clamp(1, MAX_THREADS);
     let locals: Vec<Local> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads).map(|t| { let c = &ctx; s.spawn(move || worker(c, t as u16, opt.background)) }).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    if ctx.stop.load(Ordering::Relaxed) { return Err(Stopped { entries: ctx.seen.load(Ordering::Relaxed) }); }
     let count = ctx.next_id.load(Ordering::Relaxed) as usize;
     let backoffs = ctx.gov.backoffs.load(Ordering::Relaxed);
     let mut out = build(ctx.table, locals, count, opt);
     out.stats.backoffs = backoffs;
-    out
+    Ok(out)
 }
 
 struct Owner { key: u64, first: u32, count: u32, expected: u32, kind: Kind, has_ext: bool, solo: u64, hard_clone: bool }

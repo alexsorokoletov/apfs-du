@@ -172,7 +172,7 @@ without `sudo purge`. The report must say so.
 - Apple documentation is referred to by link and notes. It is not copied.
 - No output of a scan of a real disk goes into the repository, CI, or issues.
   File paths are private data. Fixtures are synthetic.
-- CI runs on push to `main`.
+- CI runs on push to `main` and on pull requests.
 
 ## 9. Deliverable
 

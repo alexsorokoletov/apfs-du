@@ -948,3 +948,32 @@ fn batch_answers_many_questions_with_one_scan_and_no_file() {
     let help = String::from_utf8_lossy(&Command::new(BIN).arg("--help").output().unwrap().stdout).to_string();
     assert!(help.contains("batch DIR --"), "{help}");
 }
+
+#[test]
+fn a_query_stops_its_own_scan_of_a_large_directory() {
+    // `top ~` scanned the full home folder in memory. A query now stops its scan at the
+    // APFS_DU_BIG_VOLUME entry limit and tells the caller to run the scan with --keep.
+    let dir = empty_cwd("limitfx");
+    for d in 0..3 {
+        std::fs::create_dir_all(format!("{dir}/d{d}")).unwrap();
+        for f in 0..20 { std::fs::write(format!("{dir}/d{d}/f{f}"), b"x").unwrap(); }
+    }
+    let cwd = empty_cwd("limit-caches");
+    let low = [("CWD", cwd.as_str()), ("APFS_DU_BIG_VOLUME", "30")];
+    let hint = format!("apfs-du scan {dir} --keep");
+    for args in [vec!["top", &dir], vec!["tree", &dir], vec!["explain", &dir], vec!["top", &dir, "--no-cache"], vec!["top", &dir, "--keep"], vec!["batch", &dir, "--", "top", "."]] {
+        let (code, v) = run_env(&args, &low);
+        let err = v["error"].as_str().unwrap_or_else(|| panic!("{args:?}: no error: {v}"));
+        assert!(code == 1 && err.contains(&hint) && err.contains("APFS_DU_BIG_VOLUME"), "{args:?}: {v}");
+    }
+    assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0, "a stopped scan wrote a file");
+    // A higher limit lets the query scan.
+    let (code, v) = run_env(&["top", &dir], &[("CWD", &cwd), ("APFS_DU_BIG_VOLUME", "1000")]);
+    assert!(code == 0 && v["scanned"].is_object(), "{v}");
+    // An explicit scan has no limit, and the queries then read the kept scan.
+    let (code, v) = run_env(&["scan", &dir, "--keep"], &low);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = run_env(&["top", &dir], &low);
+    assert!(code == 0 && v["scanned"].is_null() && v["kept_scan"].is_string(), "{v}");
+    run_env(&["clean"], &[("CWD", &cwd)]);
+}

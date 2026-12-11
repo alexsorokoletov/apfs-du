@@ -18,7 +18,8 @@ const MAP_MIN: u64 = 128 * 1024;
 /// A query scans again when the cache is older than this number of seconds.
 const MAX_AGE: u64 = 60;
 /// A query does not start a scan of a full volume with more files than this (about 2 seconds
-/// of scan). APFS_DU_BIG_VOLUME sets another limit.
+/// of scan), and a scan that a query starts stops after this number of entries.
+/// APFS_DU_BIG_VOLUME sets another limit.
 const BIG_VOLUME: u64 = 500_000;
 /// A kept scan is deleted after this number of seconds. APFS_DU_CACHE_TTL sets another limit.
 const CACHE_TTL: u64 = 24 * 3600;
@@ -117,6 +118,9 @@ NOTES
   If fresh scans overlap, the one with the widest root answers (see scan_root).
   They never start a scan of a full volume with more than 500,000 files: run
   `apfs-du scan / --keep` one time. An old kept scan of it gives "stale" with the age.
+  A scan that a query starts (no kept scan) stops after 500,000 entries with an
+  error: for a large directory (the home folder), run `apfs-du scan DIR --keep`
+  first. APFS_DU_BIG_VOLUME sets another limit for both.
   "partial": true means some paths were not read (see "unscanned"). Give the terminal
   Full Disk Access to read them.
   A scan of a directory cannot see partners of clones outside it, so it can give a
@@ -245,9 +249,15 @@ fn parse_args(argv: Vec<String>) -> Args {
 fn is_dir(p: &[u8]) -> bool { Path::new(std::ffi::OsStr::from_bytes(p)).is_dir() }
 /// A full volume that is too large for a scan that the caller did not ask for.
 fn is_big_volume(p: &[u8]) -> bool {
-    let limit = std::env::var("APFS_DU_BIG_VOLUME").ok().and_then(|x| x.parse().ok()).unwrap_or(BIG_VOLUME);
-    sys::volume_info(p).is_none_or(|v| v.mount.as_bytes() == p && v.files > limit)
+    sys::volume_info(p).is_none_or(|v| v.mount.as_bytes() == p && v.files > big_limit())
 }
+fn big_limit() -> u64 { std::env::var("APFS_DU_BIG_VOLUME").ok().and_then(|x| x.parse().ok()).unwrap_or(BIG_VOLUME) }
+
+/// The entry limit of a scan that the caller did not ask for (a query with no kept scan).
+/// A large directory (the home folder) takes minutes and loads the machine: the caller must
+/// start that scan with `scan PATH --keep`. The limit is APFS_DU_BIG_VOLUME (at least 1).
+#[derive(Clone, Copy, PartialEq)]
+enum Limit { None, Query }
 fn show(p: &[u8]) -> std::borrow::Cow<'_, str> { String::from_utf8_lossy(p) }
 
 /// Absolute path with symlinks resolved. "/" becomes the Data volume.
@@ -346,7 +356,7 @@ impl Scanned {
     }
 }
 
-fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>) -> Scanned {
+fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>, limit: Limit) -> Scanned {
     let vol = sys::volume_info(&root).unwrap_or_default();
     let mount = vol.mount.clone();
     let snap = if snapshots_known.is_none() { Some(std::thread::spawn(move || sys::snapshot_count(&mount))) } else { None };
@@ -356,7 +366,9 @@ fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>) -> Scanned {
     let threads = a.threads.unwrap_or_else(|| sys::perf_cores().min(2)).clamp(1, 32);
     let whole_volume = root == vol.mount.as_bytes();
     let t0 = std::time::Instant::now();
-    let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume, map_min: if a.exact { 0 } else { a.map_min } });
+    let max_entries = if limit == Limit::Query { big_limit().max(1) } else { 0 };
+    let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume, map_min: if a.exact { 0 } else { a.map_min }, max_entries })
+        .unwrap_or_else(|st| fail(&format!("{} has more than {} entries (stopped after {}). A query does not make a scan this large (minutes, loads the machine). Run: apfs-du scan {} --keep  Then queries read the kept scan. Or set APFS_DU_BIG_VOLUME to a larger limit", show(&root), max_entries, st.entries, show(&root))));
     let elapsed = t0.elapsed();
     let snapshots = match snap { Some(h) => h.join().ok().flatten(), None => snapshots_known.filter(|&s| s >= 0) };
     let st = &out.stats;
@@ -394,7 +406,7 @@ fn cmd_scan(a: &Args) -> i32 {
     let [dir] = &a.pos[..] else { usage("scan needs one DIR. Example: apfs-du scan ~/Library. The full disk (minutes, loads the machine): apfs-du scan /") };
     let root = canon(dir);
     if !is_dir(&root) { fail(&format!("{} is not a directory. scan needs a directory. For one file: apfs-du explain FILE", show(&root))); }
-    let s = run_scan(root, a, None);
+    let s = run_scan(root, a, None, Limit::None);
     let (t, st) = (s.tree(), &s.out.stats);
     let mut cache_json = "null,\"cache_hint\":\"Not saved: no file was written. To save the scan (24 h) so that top, tree and explain answer at once: add --keep\"".to_string();
     if a.keep || a.cache.is_some() {
@@ -469,7 +481,7 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
             let Some(p) = path else { fail(&e) };
             if !is_dir(p) { fail(&format!("{} is a file. Use explain for one file.", show(p))); }
             if is_big_volume(p) { fail(&format!("{} is a large full volume. A query does not start a scan of it (minutes, loads the machine). Run: apfs-du scan {} --keep", show(p), show(p))); }
-            let s = run_scan(p.to_vec(), a, None);
+            let s = run_scan(p.to_vec(), a, None, Limit::Query);
             let why = if a.no_cache { "--no-cache: no cache was read or written" } else if a.keep { "no kept scan covers this path. The scan is saved now in the current directory (--keep). It holds names of files: delete it when you are done with apfs-du clean" } else { "no kept scan covers this path. No file was written. For more questions with one scan: apfs-du batch DIR -- QUERY -- QUERY (see --help)" };
             if a.keep { save(&s.tree(), &default_cache(&s.root)); }
             let note = format!("\"scanned\":{{\"reason\":\"{why}\",\"scan_ms\":{}}},", s.elapsed.as_millis());
@@ -490,7 +502,7 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
             note = format!("\"stale\":{{\"age_s\":{},\"max_age_s\":{max},\"hint\":{}}},", old.0, esc(&hint));
         } else if is_dir(&old.1) {
             let again = Args { min_file: old.2.min_file, exact: old.2.flags & tree::HEADER_EXACT != 0, ..a.clone() };
-            let s = run_scan(old.1, &again, None);
+            let s = run_scan(old.1, &again, None, Limit::None);
             drop(m);
             // The file is written again only if the caller asks for it now.
             if a.keep { save(&s.tree(), &cpath); }
@@ -505,7 +517,7 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
 fn loose(a: &Args, p: &[u8], snapshots: i32) -> query::Part {
     let l = query::live(p).unwrap_or_else(|e| fail(&e));
     if l.is_dir {
-        let s = run_scan(p.to_vec(), a, Some(snapshots));
+        let s = run_scan(p.to_vec(), a, Some(snapshots), Limit::Query);
         let r = &s.out.nodes[0];
         query::Part::Loose { kind: "dir", reclaim: r.reclaim, max: r.reclaim + r.uncertain, alloc: r.alloc, logical: r.logical }
     } else {
@@ -570,7 +582,7 @@ fn answer(a: &Args, t: &Tree, paths: &[Vec<u8>], source: &str) -> String {
                 let l = query::live(p).unwrap_or_else(|e| fail(&e));
                 if l.is_dir {
                     // A directory this small is quick to read now. Sharing with files outside it is not known.
-                    let s = run_scan(p.to_vec(), a, Some(t.hdr.snapshots));
+                    let s = run_scan(p.to_vec(), a, Some(t.hdr.snapshots), Limit::Query);
                     run_query(a, &s.tree(), 0, None, "live")
                 } else if a.cmd == "explain" {
                     query::explain_live(p, &l, t.hdr.snapshots, true).unwrap_or_else(|e| fail(&e))
@@ -621,7 +633,7 @@ fn cmd_dupes(a: &Args) -> i32 {
     // The kept scan cannot answer: scan the directory now, in memory.
     let why = if loaded.tree().hdr.min_file > min.max(1) { "the kept scan has no records for files this small" } else if loaded.tree().find(&path).is_none() { "the kept scan does not have this directory" } else { "" };
     if !why.is_empty() {
-        let s = run_scan(path.clone(), &a, None);
+        let s = run_scan(path.clone(), &a, None, Limit::Query);
         note = format!("\"scanned\":{{\"reason\":\"{why}\",\"scan_ms\":{}}},", s.elapsed.as_millis());
         loaded = Loaded::Mem(Box::new(s));
     }
@@ -661,7 +673,7 @@ fn cmd_volume(a: &Args) -> i32 {
     // No kept scan of the volume root: a small volume is quick to scan now, for the gap.
     let rooted = t.as_ref().is_some_and(|t| t.hdr.flags & tree::HEADER_VOLUME_ROOT != 0);
     if !rooted && a.cache.is_none() && !is_big_volume(vol.mount.as_bytes()) {
-        let s = run_scan(vol.mount.clone().into_bytes(), a, None);
+        let s = run_scan(vol.mount.clone().into_bytes(), a, None, Limit::Query);
         let body = query::volume_json(Some(&s.tree()), &s.vol, s.snapshots);
         emit(&format!("{{\"schema\":1,\"scanned\":{{\"reason\":\"no kept scan of the volume root. No file was written\",\"scan_ms\":{}}},\"command\":\"volume\",{}", s.elapsed.as_millis(), &body[1..]));
         return if s.out.unscanned.is_empty() { 0 } else { 3 };

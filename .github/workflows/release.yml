@@ -1,0 +1,39 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write   # create the release and upload its files
+jobs:
+  release:
+    runs-on: macos-15   # Apple silicon (arm64).
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # build.rs makes the version from the commit count
+      - name: Check that the tag is the Cargo version
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME is not v$v (Cargo.toml)"; exit 1; }
+      - name: Build
+        run: cargo build --release --locked
+      - name: Pack
+        id: pack
+        run: |
+          name="apfs-du-${GITHUB_REF_NAME}-aarch64-apple-darwin"
+          mkdir -p "dist/$name"
+          cp target/release/apfs-du README.md LICENSE SKILL.md "dist/$name/"
+          file "dist/$name/apfs-du" | grep -q arm64
+          "dist/$name/apfs-du" --version
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          cat "dist/$name.tar.gz.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.pack.outputs.name }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256" \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
