@@ -58,5 +58,5 @@ each push to `main`.
    to `curl -sL URL | shasum -a 256`, then copy it into the tap repository
    (`alexsorokoletov/homebrew-tap`, `Formula/apfs-du.rb`).
 
-The binary of a release prints the version from git (`0.1.<commits>`, as above); a Homebrew
-build has no git data and prints the Cargo version.
+A build of a tagged commit prints the tag, for example `apfs-du 0.2.0 (bd9be83)`. A Homebrew
+build has no git data and prints the Cargo version. Both are the same when step 1 is done.
