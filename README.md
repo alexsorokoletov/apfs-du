@@ -19,10 +19,19 @@ file unless you give `--keep`.
 `apfs-du` reads the physical block addresses of files that can share blocks. Blocks with the same
 address are the same blocks. A block comes back only when all its owners are deleted.
 
+## Install
+
+Apple silicon, macOS. A prebuilt binary is attached to each
+[GitHub release](https://github.com/alexsorokoletov/apfs-du/releases). Or build from source
+(a recent stable Rust):
+
+```
+cargo install --path .         # or: ./scripts/install.sh (installs in ~/.local/bin)
+```
+
 ## Use
 
 ```
-cargo build --release          # binary: target/release/apfs-du
 apfs-du top ~/Library -n 15    # 15 largest items that do not overlap (scans, answers from memory)
 apfs-du scan ~ --keep          # save the scan (24 h): the queries below then answer in milliseconds
 apfs-du scan / --keep          # full disk: exact values, minutes of work
@@ -59,16 +68,6 @@ A large scan loads the kernel file-system locks for all programs. The defaults a
 [docs/design/REPORT.md](docs/design/REPORT.md) before you use `--threads 4` or more on a
 full volume.
 
-## Tests
-
-```
-./scripts/make-fixtures.sh     # APFS disk image with clone, hard-link, sparse, compressed cases (no sudo)
-cargo test --test dupes        # 16 tests for files with equal content
-cargo test --test fixtures     # 52 tests; expected numbers come from the fixture definition and from du
-cargo test --test delete       # predicts the reclaim, deletes, compares with the real free-space change
-./scripts/bench.sh DIR         # compare with du, GNU du, dust, dua
-```
-
 ## Duplicates
 
 `dupes DIR` finds files with equal content that do not share blocks. It is the only command
@@ -85,20 +84,9 @@ Design and costs: [docs/design/DUPES.md](docs/design/DUPES.md).
 - [`dupes`: design and costs](docs/design/DUPES.md)
 - [Spike results: what the kernel returns](docs/design/spike-results.md)
 - [Apple reference links](docs/apple/README.md)
+- [Development: setup, version, tests, release](DEVELOPMENT.md)
 
 Copyright © 2026 Alex Sorokoletov. [MIT License](LICENSE).
-
-## Install and version
-
-`./scripts/install.sh` builds the release binary and installs it in `~/.local/bin`. The first
-run also sets the git hooks path to `.githooks`. After that, each commit installs the new binary
-(the `post-commit` hook; log in `target/install.log`).
-
-`apfs-du --version` prints, for example, `apfs-du 0.1.14 (build 3, bd9be83)`:
-
-- `14`: the number of commits. It goes up with each commit.
-- `build 3`: a local build number. It goes up with each run of the install script.
-- `bd9be83`: the commit. `-dirty` is added when the build had changes that were not committed.
 
 ## Output format
 
