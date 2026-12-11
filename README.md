@@ -128,7 +128,8 @@ the limit. A scan of a full volume is not started again automatically: you get a
 the age.
 If no kept scan covers the path, a query scans it first. A query never starts a scan of a large full
 volume (more than 500,000 files; `APFS_DU_BIG_VOLUME` sets another limit): run `apfs-du scan /`
-for that. A small volume (a disk image, a USB stick) is scanned as a directory is. `scan` has
+for that. A scan that a query starts also stops after 500,000 entries (the same limit), with an
+error: for a large directory such as the home folder, run `apfs-du scan ~ --keep` first. A small volume (a disk image, a USB stick) is scanned as a directory is. `scan` has
 no default path.
 If fresh scans overlap, the scan with the widest root answers, because it knows more partners
 of shared blocks. If no scan is fresh, the scan with the most specific root is made again.
