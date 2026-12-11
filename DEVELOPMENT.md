@@ -21,6 +21,9 @@ in `target/install.log`). Undo: `git config --unset core.hooksPath`.
 - `build 3`: a local build number. It goes up with each run of the install script.
 - `bd9be83`: the commit. `-dirty` is added when the build had changes that were not committed.
 
+`build.rs` makes this string from git. A build with no git data of this repository (a source
+tarball, a Homebrew build) prints the Cargo version, for example `apfs-du 0.1.0 (build 0, nogit)`.
+
 ## Tests
 
 Do not run a scan of the full volume, `/` or the home folder in a test. The tests use synthetic

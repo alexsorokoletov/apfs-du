@@ -1,4 +1,5 @@
 //! Version data for `--version`: commit count, local build number, commit hash.
+//! With no git data (a source tarball, a Homebrew build), the Cargo version is used.
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
@@ -8,14 +9,29 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    // The patch number is the number of commits: it goes up with each commit.
-    let commits = git(&["rev-list", "--count", "HEAD"]).unwrap_or_else(|| "0".into());
-    let mut hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "nogit".into());
-    if git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty()) { hash.push_str("-dirty"); }
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    // Only the git data of this repository counts: a source tarball can be unpacked inside
+    // some other git work tree.
+    let own_git = git(&["rev-parse", "--show-toplevel"])
+        .and_then(|t| std::fs::canonicalize(t).ok())
+        .is_some_and(|t| std::fs::canonicalize(&dir).is_ok_and(|d| d == t));
     // The build number is local to this machine. `scripts/install.sh` adds 1 for each build.
     let build = std::fs::read_to_string(".build-number").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
-    println!("cargo:rustc-env=APFS_DU_VERSION=0.1.{commits} (build {build}, {hash})");
-    for p in ["build.rs", "src", "Cargo.toml", ".build-number", ".git/HEAD", ".git/refs/heads", ".git/index"] {
-        println!("cargo:rerun-if-changed={p}");
+    let version = match own_git.then(|| git(&["rev-list", "--count", "HEAD"])).flatten() {
+        Some(commits) => {
+            // The patch number is the number of commits: it goes up with each commit.
+            let mut hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "nogit".into());
+            if git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty()) { hash.push_str("-dirty"); }
+            format!("0.1.{commits} (build {build}, {hash})")
+        }
+        None => format!("{} (build {build}, nogit)", env!("CARGO_PKG_VERSION")),
+    };
+    println!("cargo:rustc-env=APFS_DU_VERSION={version}");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=src");
+    // A path that does not exist makes Cargo run this script for each build: name only paths that exist.
+    for p in [".build-number", ".git/HEAD", ".git/refs/heads", ".git/index"] {
+        if std::path::Path::new(p).exists() { println!("cargo:rerun-if-changed={p}"); }
     }
 }
