@@ -5,7 +5,7 @@ description: Answer disk-space questions on macOS (APFS) with apfs-du, which giv
 
 # apfs-du: disk space on macOS, for agents
 
-`apfs-du` is read-only. It never deletes or changes files. Output is JSON for an agent.
+`apfs-du` is read-only for your files: it never deletes or changes them. Output is JSON for an agent.
 `apfs-du --help` is the full interface. Install: see the README of
 https://github.com/alexsorokoletov/apfs-du (check with `apfs-du --version`).
 
