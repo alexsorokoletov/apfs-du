@@ -29,6 +29,12 @@ Apple silicon, macOS. A prebuilt binary is attached to each
 cargo install --path .         # or: ./scripts/install.sh (installs in ~/.local/bin)
 ```
 
+## Agent skill
+
+`SKILL.md` tells a coding agent when and how to use the tool (rank by `reclaimable`, use
+`batch`, no full-volume scan or delete without the user's OK). Add it with
+`npx skills add alexsorokoletov/apfs-du`.
+
 ## Use
 
 ```
