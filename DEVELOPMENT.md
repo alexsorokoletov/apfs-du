@@ -44,3 +44,19 @@ cargo test --release --test memory -- --nocapture   # small directories hold no 
 
 CI (`.github/workflows/test.yml`) runs the same suites on `macos-15` for each pull request and
 each push to `main`.
+
+## Release
+
+1. Set `version` in `Cargo.toml` to the new version (for example `0.2.0`) and merge to `main`.
+2. Tag that commit `v0.2.0` and push the tag. The workflow `.github/workflows/release.yml` checks
+   that the tag is the Cargo version, builds the arm64 binary on `macos-15`, packs
+   `apfs-du-v0.2.0-aarch64-apple-darwin.tar.gz` and its `.sha256`, and attaches them to a GitHub
+   release.
+3. Homebrew: the formula draft is `packaging/homebrew/apfs-du.rb`. It builds from the source
+   tarball of the tag. Set its `url` to
+   `https://github.com/alexsorokoletov/apfs-du/archive/refs/tags/v0.2.0.tar.gz` and its `sha256`
+   to `curl -sL URL | shasum -a 256`, then copy it into the tap repository
+   (`alexsorokoletov/homebrew-tap`, `Formula/apfs-du.rb`).
+
+The binary of a release prints the version from git (`0.1.<commits>`, as above); a Homebrew
+build has no git data and prints the Cargo version.
