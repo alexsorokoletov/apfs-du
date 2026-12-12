@@ -196,8 +196,8 @@ pub fn top(t: &Tree, base: u32, n: usize, m: Metric, files_only: bool) -> String
     let rows: Vec<String> = keyed.iter().map(|x| item_json(t, &x.1, base)).collect();
     let mut notes: Vec<&str> = Vec::new();
     if files_only { notes.push("Only files with a record of their own are rows (default: 1 MB and larger, see --min-file). With --by reclaimable, a file that frees nothing alone (clone, hard link) is not a row: use --by allocated. The last row, kind rest, holds the bytes that are in no file row."); }
-    if keyed.iter().any(|x| x.1.shared_out > 0) { notes.push("shared_outside bytes become free only together with the partners. Partners: apfs-du explain PATH. Value of a set: apfs-du explain PATH1 PATH2 ..."); }
-    if keyed.iter().any(|x| x.1.shared > 0) { notes.push("kind rest, shared_between_children: blocks that items of the directory share with each other. They become free when all those items are deleted. The groups: apfs-du explain DIR (shared_inside)."); }
+    if keyed.iter().any(|x| x.1.shared_out > 0) { notes.push("shared_outside bytes become free only together with the partners. Partners: chonkmap explain PATH. Value of a set: chonkmap explain PATH1 PATH2 ..."); }
+    if keyed.iter().any(|x| x.1.shared > 0) { notes.push("kind rest, shared_between_children: blocks that items of the directory share with each other. They become free when all those items are deleted. The groups: chonkmap explain DIR (shared_inside)."); }
     if shown > total { notes.push("shown is larger than total: each row counts a hard-linked file in full, the total counts it one time."); }
     format!("{{\"schema\":1,\"command\":\"top\",\"base\":{},\"by\":\"{}\",\"scan_root\":{},\"scan_age_s\":{},\"total\":{},\"shown\":{},\"items\":[\n{}\n]{}}}",
         esc(&t.abs_path(base)), m.name(), esc(&String::from_utf8_lossy(t.root)), age(t), total, shown, rows.join(",\n"),
@@ -368,7 +368,7 @@ fn partners_json(t: &Tree, s: &Shares, shared_out: u64, many: bool) -> (String, 
         let rows: Vec<String> = s.partners.iter().take(PARTNERS).map(|&(i, b)| format!("{{\"path\":{},\"bytes\":{b}}}", esc(&t.abs_path(i)))).collect();
         j = format!(",\"shared_with\":[{}]", rows.join(","));
         if s.partners.len() > PARTNERS { j += &format!(",\"shared_with_more\":{}", s.partners.len() - PARTNERS); }
-        notes.push(if many { "shared_with: items outside this set that use the same blocks. Add them to the set to free those bytes." } else { "shared_with: the items that use the same blocks. For the bytes that a set of items frees together: apfs-du explain PATH1 PATH2 ..." }.to_string());
+        notes.push(if many { "shared_with: items outside this set that use the same blocks. Add them to the set to free those bytes." } else { "shared_with: the items that use the same blocks. For the bytes that a set of items frees together: chonkmap explain PATH1 PATH2 ..." }.to_string());
     }
     if s.missing || (shared_out > 0 && s.partners.is_empty()) { notes.push("Some partners are not in this scan: they are outside the scanned directory, or they are small files that were not mapped.".into()); }
     (j, notes)
@@ -397,7 +397,7 @@ pub fn explain_node(t: &Tree, i: u32, live: Option<&Live>, source: &str) -> Stri
     let (mut pj, mut more) = partners_json(t, &shares(t, &[i]), n.shared_out, false);
     if n.flags & F_DIR != 0 && n.child_count > 0 {
         let ij = inside_json(t, i);
-        if !ij.is_empty() { more.push("shared_inside: groups of items below this path that use the same blocks. A group frees its bytes only when all its items are deleted. All items of a group: apfs-du explain ITEM (shared_with).".into()); }
+        if !ij.is_empty() { more.push("shared_inside: groups of items below this path that use the same blocks. A group frees its bytes only when all its items are deleted. All items of a group: chonkmap explain ITEM (shared_with).".into()); }
         pj += &ij;
         let r = rest_of(t, i, Metric::Reclaim);
         if r.reclaim > 0 && t.children(i).any(|c| t.nodes[c as usize].shared_out > 0) {
@@ -427,7 +427,7 @@ pub fn explain_live(path: &[u8], l: &Live, snapshots: i32, in_scan: bool) -> Res
     if share && !hard {
         let dir = String::from_utf8_lossy(&path[..path.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1)]).into_owned();
         more.push(if in_scan { "This file can share blocks with other files. A scan has no record for one small file (see --min-file), so its partners are not known. The value of its directory includes it.".to_string() }
-            else { format!("This file can share blocks with other files (clones). One file alone does not tell which, so the value is a range and shared_outside is not known. For the partners, ask for a directory that holds them: apfs-du explain {dir}") });
+            else { format!("This file can share blocks with other files (clones). One file alone does not tell which, so the value is a range and shared_outside is not known. For the partners, ask for a directory that holds them: chonkmap explain {dir}") });
     }
     // Shared bytes of a clone are known only with its partners.
     let shared_json = if share && !hard { "null".to_string() } else { shared.to_string() };
@@ -569,7 +569,7 @@ pub fn volume_json(t: Option<&Tree>, live: &sys::VolInfo, snapshots: Option<i32>
     }
     if !s.contains("\"reconcile\":{") {
         if t.is_none() { s += ",\"reconcile\":null"; }
-        s += &format!(",\"reconcile_hint\":{}", esc(&format!("The gap needs a scan of the volume root. Run: apfs-du scan {} --keep  (its result has the gap; volume then reads the kept scan)", live.mount)));
+        s += &format!(",\"reconcile_hint\":{}", esc(&format!("The gap needs a scan of the volume root. Run: chonkmap scan {} --keep  (its result has the gap; volume then reads the kept scan)", live.mount)));
     }
     s + "}"
 }

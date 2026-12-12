@@ -1,4 +1,4 @@
-//! apfs-du: read-only APFS disk space analyzer for coding agents.
+//! chonkmap: read-only APFS disk space analyzer for coding agents.
 //! Copyright © 2026 Alex Sorokoletov. MIT License.
 mod dupes;
 mod human;
@@ -19,12 +19,12 @@ const MAP_MIN: u64 = 128 * 1024;
 const MAX_AGE: u64 = 60;
 /// A query does not start a scan of a full volume with more files than this (about 2 seconds
 /// of scan), and a scan that a query starts stops after this number of entries.
-/// APFS_DU_BIG_VOLUME sets another limit.
+/// CHONKMAP_BIG_VOLUME sets another limit.
 const BIG_VOLUME: u64 = 500_000;
-/// A kept scan is deleted after this number of seconds. APFS_DU_CACHE_TTL sets another limit.
+/// A kept scan is deleted after this number of seconds. CHONKMAP_CACHE_TTL sets another limit.
 const CACHE_TTL: u64 = 24 * 3600;
 
-const HELP: &str = r#"apfs-du - what uses the real space on an APFS disk.
+const HELP: &str = r#"chonkmap - what uses the real space on an APFS disk.
 It never changes or deletes your files. It writes no file, unless you give --keep. It reads no file contents, but for dupes.
 
 SIZES (bytes), for each file or directory:
@@ -55,14 +55,14 @@ COMMANDS
   batch DIR -- QUERY -- QUERY ...
                    One scan of DIR answers many top, tree and explain queries (their
                    paths are relative to DIR). Use it for more than one question:
-                   apfs-du batch ~/proj -- top . -n 5 -- explain a b -- tree src
+                   chonkmap batch ~/proj -- top . -n 5 -- explain a b -- tree src
   clean            Delete the kept scans in the current directory now.
   volume [PATH]    Container size, free space, snapshots, and the gap between the scan
                    and the bytes the volume uses (gap = snapshots, purgeable, metadata).
 
 OUTPUT
   JSON when an agent or a pipe reads the output. Text when a person runs the tool in
-  a terminal. To force one: --json, --text, --format json|text, or APFS_DU_FORMAT.
+  a terminal. To force one: --json, --text, --format json|text, or CHONKMAP_FORMAT.
   JSON has exact bytes. Text has rounded sizes in decimal units (1 MB = 1,000,000).
   Fields:
   kind         file, dir, or rest.
@@ -96,8 +96,8 @@ OPTIONS
   --min SIZE       tree: hide items smaller than SIZE (example: 100M).
   --keep           scan, top, tree, explain: save the scan as a cache file (it holds
                    names of files and directories) in the current directory:
-                   ./apfs-du-scan-ID.cache. Queries find it only from that directory.
-                   Delete it when you are done (apfs-du clean). A run of the tool
+                   ./chonkmap-scan-ID.cache. Queries find it only from that directory.
+                   Delete it when you are done (chonkmap clean). A run of the tool
                    in that directory deletes it after 24 hours.
   --cache FILE     Cache file to write or read, in place of the default one.
   --no-cache       Read no kept scan: scan PATH now and answer from memory.
@@ -112,15 +112,15 @@ OPTIONS
 
 NOTES
   top, tree and explain scan PATH and answer from memory ("scanned" in the result).
-  For many queries on a large directory, run `apfs-du scan DIR --keep` first: then
+  For many queries on a large directory, run `chonkmap scan DIR --keep` first: then
   they read the kept scan and answer in milliseconds.
   If the kept scan is older than --max-age, they scan again first ("rescanned").
   If fresh scans overlap, the one with the widest root answers (see scan_root).
   They never start a scan of a full volume with more than 500,000 files: run
-  `apfs-du scan / --keep` one time. An old kept scan of it gives "stale" with the age.
+  `chonkmap scan / --keep` one time. An old kept scan of it gives "stale" with the age.
   A scan that a query starts (no kept scan) stops after 500,000 entries with an
-  error: for a large directory (the home folder), run `apfs-du scan DIR --keep`
-  first. APFS_DU_BIG_VOLUME sets another limit for both.
+  error: for a large directory (the home folder), run `chonkmap scan DIR --keep`
+  first. CHONKMAP_BIG_VOLUME sets another limit for both.
   "partial": true means some paths were not read (see "unscanned"). Give the terminal
   Full Disk Access to read them.
   A scan of a directory cannot see partners of clones outside it, so it can give a
@@ -130,8 +130,8 @@ NOTES
   Snapshots hold blocks of deleted files until the snapshot is deleted.
 
 EXAMPLE
-  apfs-du top ~/Library -n 15 && apfs-du explain ~/Library/Caches
-  apfs-du explain build-a build-b     (what do the two free together?)
+  chonkmap top ~/Library -n 15 && chonkmap explain ~/Library/Caches
+  chonkmap explain build-a build-b     (what do the two free together?)
 
 Exit codes: 0 success, 1 error, 2 usage error, 3 partial scan (results are valid, not complete).
 "#;
@@ -145,10 +145,10 @@ static TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// Variables that coding agents set for the commands they run.
 const AGENT_ENV: [&str; 8] = ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_THREAD_ID", "OPENCODE", "AI_AGENT", "AGENT", "CURSOR_AGENT", "GEMINI_CLI"];
 
-/// Order: an option, then APFS_DU_FORMAT, then JSON for an agent or a pipe, then text.
+/// Order: an option, then CHONKMAP_FORMAT, then JSON for an agent or a pipe, then text.
 fn pick_format() {
     let args: Vec<String> = std::env::args().collect();
-    let mut want: Option<String> = std::env::var("APFS_DU_FORMAT").ok();
+    let mut want: Option<String> = env_opt("FORMAT");
     for (i, x) in args.iter().enumerate() {
         match x.as_str() {
             "--json" => want = Some("json".into()),
@@ -170,7 +170,7 @@ fn emit(json: &str) {
     if TEXT.load(std::sync::atomic::Ordering::Relaxed) { print!("{}", human::render(json)) } else { println!("{json}") }
 }
 
-fn usage(msg: &str) -> ! { emit(&format!("{{\"schema\":1,\"error\":{},\"hint\":\"run apfs-du --help\"}}", esc(msg))); std::process::exit(2) }
+fn usage(msg: &str) -> ! { emit(&format!("{{\"schema\":1,\"error\":{},\"hint\":\"run chonkmap --help\"}}", esc(msg))); std::process::exit(2) }
 fn fail(msg: &str) -> ! { emit(&format!("{{\"schema\":1,\"error\":{}}}", esc(msg))); std::process::exit(1) }
 
 fn parse_size(s: &str) -> Option<u64> {
@@ -200,7 +200,7 @@ fn parse_args(argv: Vec<String>) -> Args {
         if x.starts_with('-') && x.len() > 1 { a.given.push(x.clone()); }
         match x.as_str() {
             "-h" | "--help" | "help" => { print!("{HELP}"); std::process::exit(0) }
-            "-V" | "--version" => { println!("apfs-du {}", env!("APFS_DU_VERSION")); std::process::exit(0) }
+            "-V" | "--version" => { println!("chonkmap {}", env!("CHONKMAP_VERSION")); std::process::exit(0) }
             "-n" => a.n = Some(val("-n").parse().unwrap_or_else(|_| usage("-n needs a number"))),
             "--by" => a.by = Metric::parse(&val("--by")).unwrap_or_else(|| usage("--by needs reclaimable, allocated or logical")),
             "--json" | "--text" => {}
@@ -251,11 +251,13 @@ fn is_dir(p: &[u8]) -> bool { Path::new(std::ffi::OsStr::from_bytes(p)).is_dir()
 fn is_big_volume(p: &[u8]) -> bool {
     sys::volume_info(p).is_none_or(|v| v.mount.as_bytes() == p && v.files > big_limit())
 }
-fn big_limit() -> u64 { std::env::var("APFS_DU_BIG_VOLUME").ok().and_then(|x| x.parse().ok()).unwrap_or(BIG_VOLUME) }
+/// CHONKMAP_<NAME>, or the old name APFS_DU_<NAME> (the tool was apfs-du before 0.2).
+fn env_opt(name: &str) -> Option<String> { std::env::var(format!("CHONKMAP_{name}")).or_else(|_| std::env::var(format!("APFS_DU_{name}"))).ok() }
+fn big_limit() -> u64 { env_opt("BIG_VOLUME").and_then(|x| x.parse().ok()).unwrap_or(BIG_VOLUME) }
 
 /// The entry limit of a scan that the caller did not ask for (a query with no kept scan).
 /// A large directory (the home folder) takes minutes and loads the machine: the caller must
-/// start that scan with `scan PATH --keep`. The limit is APFS_DU_BIG_VOLUME (at least 1).
+/// start that scan with `scan PATH --keep`. The limit is CHONKMAP_BIG_VOLUME (at least 1).
 #[derive(Clone, Copy, PartialEq)]
 enum Limit { None, Query }
 fn show(p: &[u8]) -> std::borrow::Cow<'_, str> { String::from_utf8_lossy(p) }
@@ -269,7 +271,7 @@ fn canon(p: &str) -> Vec<u8> {
 
 /// Name of a kept scan. It is in the current directory, where the caller sees it as a new
 /// file and can delete it. Only files with this name are read or deleted by the tool.
-const KEPT: &str = "apfs-du-scan-";
+const KEPT: &str = "chonkmap-scan-";
 
 /// The kept scans (and their ".prev" copies) in the current directory. Only a regular file
 /// of this user that no other user can read or write counts: a file that a different user
@@ -302,7 +304,7 @@ fn default_cache(root: &[u8]) -> PathBuf {
     cwd.join(format!("{KEPT}{h:016x}.cache"))
 }
 
-fn cache_ttl() -> u64 { std::env::var("APFS_DU_CACHE_TTL").ok().and_then(|x| x.parse().ok()).unwrap_or(CACHE_TTL) }
+fn cache_ttl() -> u64 { env_opt("CACHE_TTL").and_then(|x| x.parse().ok()).unwrap_or(CACHE_TTL) }
 
 /// Deletes the kept scans in the current directory that are older than `ttl` seconds
 /// (0 = all). Returns the number of files and their bytes. A kept scan holds names of files:
@@ -342,8 +344,8 @@ fn find_cache(path: Option<&[u8]>, fresh: Option<u64>) -> Result<PathBuf, String
         if best.as_ref().map_or(true, |b| rank > b.0) { best = Some((rank, p)); }
     }
     best.map(|b| b.1).ok_or_else(|| match path {
-        Some(q) => format!("no kept scan in the current directory covers {}. Run here: apfs-du scan {} --keep", String::from_utf8_lossy(q), String::from_utf8_lossy(q)),
-        None => "no kept scan in the current directory. Give a PATH, or run here: apfs-du scan PATH --keep".to_string(),
+        Some(q) => format!("no kept scan in the current directory covers {}. Run here: chonkmap scan {} --keep", String::from_utf8_lossy(q), String::from_utf8_lossy(q)),
+        None => "no kept scan in the current directory. Give a PATH, or run here: chonkmap scan PATH --keep".to_string(),
     })
 }
 
@@ -368,7 +370,7 @@ fn run_scan(root: Vec<u8>, a: &Args, snapshots_known: Option<i32>, limit: Limit)
     let t0 = std::time::Instant::now();
     let max_entries = if limit == Limit::Query { big_limit().max(1) } else { 0 };
     let out = scan::scan(&root, &scan::Options { threads, background: a.background, min_file: a.min_file, whole_volume, map_min: if a.exact { 0 } else { a.map_min }, max_entries })
-        .unwrap_or_else(|st| fail(&format!("{} has more than {} entries (stopped after {}). A query does not make a scan this large (minutes, loads the machine). Run: apfs-du scan {} --keep  Then queries read the kept scan. Or set APFS_DU_BIG_VOLUME to a larger limit", show(&root), max_entries, st.entries, show(&root))));
+        .unwrap_or_else(|st| fail(&format!("{} has more than {} entries (stopped after {}). A query does not make a scan this large (minutes, loads the machine). Run: chonkmap scan {} --keep  Then queries read the kept scan. Or set CHONKMAP_BIG_VOLUME to a larger limit", show(&root), max_entries, st.entries, show(&root))));
     let elapsed = t0.elapsed();
     let snapshots = match snap { Some(h) => h.join().ok().flatten(), None => snapshots_known.filter(|&s| s >= 0) };
     let st = &out.stats;
@@ -403,9 +405,9 @@ fn save(t: &Tree, path: &Path) -> u64 {
 
 fn cmd_scan(a: &Args) -> i32 {
     // No default path: a scan of the full disk takes minutes and loads the machine.
-    let [dir] = &a.pos[..] else { usage("scan needs one DIR. Example: apfs-du scan ~/Library. The full disk (minutes, loads the machine): apfs-du scan /") };
+    let [dir] = &a.pos[..] else { usage("scan needs one DIR. Example: chonkmap scan ~/Library. The full disk (minutes, loads the machine): chonkmap scan /") };
     let root = canon(dir);
-    if !is_dir(&root) { fail(&format!("{} is not a directory. scan needs a directory. For one file: apfs-du explain FILE", show(&root))); }
+    if !is_dir(&root) { fail(&format!("{} is not a directory. scan needs a directory. For one file: chonkmap explain FILE", show(&root))); }
     let s = run_scan(root, a, None, Limit::None);
     let (t, st) = (s.tree(), &s.out.stats);
     let mut cache_json = "null,\"cache_hint\":\"Not saved: no file was written. To save the scan (24 h) so that top, tree and explain answer at once: add --keep\"".to_string();
@@ -416,7 +418,7 @@ fn cmd_scan(a: &Args) -> i32 {
         let fresh = match a.max_age { Some(max) if !is_big_volume(&s.root) => max.to_string(), _ => "null".into() };
         // A file that the caller names with --cache is not deleted by the tool.
         let expires = if a.cache.is_none() { cache_ttl().to_string() } else { "null".into() };
-        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh},\"expires_in_s\":{expires},\"note\":\"This file holds names of your files and directories. Delete it when you are done: apfs-du clean (run in this directory). The tool deletes it after the expiry only when it runs in this directory again\"}}", esc(&path.to_string_lossy()));
+        cache_json = format!("{{\"path\":{},\"bytes\":{len},\"fresh_for_s\":{fresh},\"expires_in_s\":{expires},\"note\":\"This file holds names of your files and directories. Delete it when you are done: chonkmap clean (run in this directory). The tool deletes it after the expiry only when it runs in this directory again\"}}", esc(&path.to_string_lossy()));
     }
     let secs = s.elapsed.as_secs_f64().max(1e-9);
     let top: Vec<String> = t.children(0).take(10).map(|c| {
@@ -480,9 +482,9 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
             // long and loads the machine, so the caller must ask for it.
             let Some(p) = path else { fail(&e) };
             if !is_dir(p) { fail(&format!("{} is a file. Use explain for one file.", show(p))); }
-            if is_big_volume(p) { fail(&format!("{} is a large full volume. A query does not start a scan of it (minutes, loads the machine). Run: apfs-du scan {} --keep", show(p), show(p))); }
+            if is_big_volume(p) { fail(&format!("{} is a large full volume. A query does not start a scan of it (minutes, loads the machine). Run: chonkmap scan {} --keep", show(p), show(p))); }
             let s = run_scan(p.to_vec(), a, None, Limit::Query);
-            let why = if a.no_cache { "--no-cache: no cache was read or written" } else if a.keep { "no kept scan covers this path. The scan is saved now in the current directory (--keep). It holds names of files: delete it when you are done with apfs-du clean" } else { "no kept scan covers this path. No file was written. For more questions with one scan: apfs-du batch DIR -- QUERY -- QUERY (see --help)" };
+            let why = if a.no_cache { "--no-cache: no cache was read or written" } else if a.keep { "no kept scan covers this path. The scan is saved now in the current directory (--keep). It holds names of files: delete it when you are done with chonkmap clean" } else { "no kept scan covers this path. No file was written. For more questions with one scan: chonkmap batch DIR -- QUERY -- QUERY (see --help)" };
             if a.keep { save(&s.tree(), &default_cache(&s.root)); }
             let note = format!("\"scanned\":{{\"reason\":\"{why}\",\"scan_ms\":{}}},", s.elapsed.as_millis());
             return (Loaded::Mem(Box::new(s)), note, "live");
@@ -498,7 +500,7 @@ fn load(a: &Args, path: Option<&[u8]>) -> (Loaded, String, &'static str) {
         if old.2.flags & tree::HEADER_VOLUME_ROOT != 0 && is_big_volume(&old.1) {
             // The hint names a path. A bare "scan" must never read as "scan the full disk".
             let dir = match path { Some(p) if p != &old.1[..] && is_dir(p) => show(p).into_owned(), _ => "DIR".into() };
-            let hint = format!("This is a kept scan of a large full volume. A query does not start it again. For new values of one directory: apfs-du scan {dir}  For the full volume (minutes, loads the machine): apfs-du scan {} --keep", show(&old.1));
+            let hint = format!("This is a kept scan of a large full volume. A query does not start it again. For new values of one directory: chonkmap scan {dir}  For the full volume (minutes, loads the machine): chonkmap scan {} --keep", show(&old.1));
             note = format!("\"stale\":{{\"age_s\":{},\"max_age_s\":{max},\"hint\":{}}},", old.0, esc(&hint));
         } else if is_dir(&old.1) {
             let again = Args { min_file: old.2.min_file, exact: old.2.flags & tree::HEADER_EXACT != 0, ..a.clone() };
@@ -601,7 +603,7 @@ fn cmd_batch(argv: Vec<String>) -> i32 {
     let mut parts = argv.split(|x| x == "--");
     let a = parse_args(parts.next().unwrap_or_default().to_vec());
     let queries: Vec<Args> = parts.map(|q| parse_args(q.to_vec())).collect();
-    const FORM: &str = "Form: apfs-du batch DIR -- top . -n 5 -- explain a b -- tree sub --depth 1";
+    const FORM: &str = "Form: chonkmap batch DIR -- top . -n 5 -- explain a b -- tree sub --depth 1";
     let [dir] = &a.pos[..] else { usage(&format!("batch needs one DIR. {FORM}")) };
     if queries.is_empty() { usage(&format!("batch needs one query or more after DIR, each after --. {FORM}")); }
     if let Some(q) = queries.iter().find(|q| !matches!(q.cmd.as_str(), "top" | "tree" | "explain")) { usage(&format!("batch takes top, tree and explain, not '{}'. {FORM}", q.cmd)); }
@@ -623,7 +625,7 @@ fn cmd_batch(argv: Vec<String>) -> i32 {
 
 /// Files with equal content. The only command that reads file contents.
 fn cmd_dupes(a: &Args) -> i32 {
-    let [dir] = &a.pos[..] else { usage("dupes needs one DIR. Example: apfs-du dupes ~/Downloads") };
+    let [dir] = &a.pos[..] else { usage("dupes needs one DIR. Example: chonkmap dupes ~/Downloads") };
     let path = canon(dir);
     if !is_dir(&path) { fail(&format!("{} is not a directory", show(&path))); }
     let min = if a.min_set { a.min } else { 10 << 20 };
@@ -652,7 +654,7 @@ fn cmd_diff(a: &Args) -> i32 {
             let p = a.pos.first().map(|s| canon(s));
             let cur = match &a.cache { Some(c) => c.clone(), None => find_cache(p.as_deref(), None).unwrap_or_else(|e| fail(&e)) };
             let prev = cur.with_extension("prev");
-            if !prev.exists() { fail("there is only one kept scan of this path. Run apfs-du scan PATH --keep again later, then diff."); }
+            if !prev.exists() { fail("there is only one kept scan of this path. Run chonkmap scan PATH --keep again later, then diff."); }
             (prev, cur)
         }
         _ => usage("diff takes two cache files, or one PATH, or nothing"),

@@ -27,12 +27,12 @@ fn main() {
             // A release (a commit with a tag vX.Y.Z) prints the version of the tag.
             match git(&["describe", "--tags", "--exact-match", "HEAD"]).and_then(|t| t.strip_prefix('v').map(str::to_string)) {
                 Some(tag) if !dirty => format!("{tag} ({hash})"),
-                _ => format!("0.1.{commits} (build {build}, {hash})"),
+                _ => format!("0.2.{commits} (build {build}, {hash})"),
             }
         }
         None => format!("{} (build {build}, nogit)", env!("CARGO_PKG_VERSION")),
     };
-    println!("cargo:rustc-env=APFS_DU_VERSION={version}");
+    println!("cargo:rustc-env=CHONKMAP_VERSION={version}");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=src");

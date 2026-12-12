@@ -4,7 +4,7 @@
 use serde_json::Value;
 use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_apfs-du");
+const BIN: &str = env!("CARGO_BIN_EXE_chonkmap");
 const DIR: &str = env!("CARGO_MANIFEST_DIR");
 const MB: u64 = 1024 * 1024;
 

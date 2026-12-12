@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::process::Command;
 use std::sync::OnceLock;
 
-const BIN: &str = env!("CARGO_BIN_EXE_apfs-du");
+const BIN: &str = env!("CARGO_BIN_EXE_chonkmap");
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/dupfx");
 const SIZE: usize = 12 << 20;
 

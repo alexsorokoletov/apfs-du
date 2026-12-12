@@ -1,4 +1,18 @@
-# apfs-du
+<p align="center"><img src="docs/media/icon-128.png" width="96" alt="chonkmap: a hamster with a loupe"></p>
+
+<h1 align="center">chonkmap</h1>
+
+<p align="center"><b>The disk map for coding agents.</b><br>
+What uses the real space on a Mac, and how many bytes really come back when you delete it.</p>
+
+<p align="center">
+  <a href="https://github.com/alexsorokoletov/chonkmap/raw/main/docs/media/chonkmap-launch.mp4"><img src="docs/media/chonkmap-demo.gif" width="880" alt="chonkmap launch film: the hamster audits a disk map, finds the real reclaimable bytes, and hands JSON to an agent"></a><br>
+  <sub><a href="https://github.com/alexsorokoletov/chonkmap/raw/main/docs/media/chonkmap-launch.mp4">Watch with sound (37 s)</a></sub>
+</p>
+
+```
+brew install alexsorokoletov/tap/chonkmap
+```
 
 Read-only disk space analyzer for macOS APFS, made for coding agents (Claude Code, opencode, Codex).
 It tells an agent how many bytes come back when a path is deleted, with the APFS rules applied:
@@ -6,6 +20,9 @@ clones, hard links, sparse files, compressed files, dataless (cloud) files, and 
 
 Rust, native arm64. Output is JSON. The tool never deletes or changes files, and it writes no
 file unless you give `--keep`.
+
+chonkmap was called `apfs-du` before version 0.2. The old command name still works, and the
+old `APFS_DU_*` environment variables are still read.
 
 ## Why not `du`
 
@@ -16,13 +33,19 @@ file unless you give `--keep`.
 | Directory with 1 of 4 hard-link names | 8 MB | 0 bytes come back |
 | Two clones, 4 MB changed in one, both deleted | 32 MB | 20 MB come back |
 
-`apfs-du` reads the physical block addresses of files that can share blocks. Blocks with the same
+`chonkmap` reads the physical block addresses of files that can share blocks. Blocks with the same
 address are the same blocks. A block comes back only when all its owners are deleted.
 
 ## Install
 
-Apple silicon, macOS. A prebuilt binary is attached to each
-[GitHub release](https://github.com/alexsorokoletov/apfs-du/releases). Or build from source
+Apple silicon, macOS:
+
+```
+brew install alexsorokoletov/tap/chonkmap
+```
+
+A prebuilt binary is also attached to each
+[GitHub release](https://github.com/alexsorokoletov/chonkmap/releases). Or build from source
 (a recent stable Rust):
 
 ```
@@ -33,23 +56,23 @@ cargo install --path .         # or: ./scripts/install.sh (installs in ~/.local/
 
 `SKILL.md` tells a coding agent when and how to use the tool (rank by `reclaimable`, use
 `batch`, no full-volume scan or delete without the user's OK). Add it with
-`npx skills add alexsorokoletov/apfs-du`.
+`npx skills add alexsorokoletov/chonkmap`.
 
 ## Use
 
 ```
-apfs-du top ~/Library -n 15    # 15 largest items that do not overlap (scans, answers from memory)
-apfs-du scan ~ --keep          # save the scan (24 h): the queries below then answer in milliseconds
-apfs-du scan / --keep          # full disk: exact values, minutes of work
-apfs-du tree ~/Library --depth 2
-apfs-du explain ~/Library/Caches
-apfs-du explain build-a build-b   # the bytes that the two free when both are deleted
-apfs-du diff                   # what changed between the last two kept scans
-apfs-du dupes ~/Downloads      # files with equal content that are real copies (reads file contents)
-apfs-du batch ~/proj -- top . -n 5 -- explain a b -- tree src   # many questions, one scan, no file
-apfs-du clean                  # delete the kept scans in the current directory
-apfs-du volume                 # container, snapshots, and the gap the scan cannot explain
-apfs-du --help                 # the full interface; sufficient for an agent
+chonkmap top ~/Library -n 15    # 15 largest items that do not overlap (scans, answers from memory)
+chonkmap scan ~ --keep          # save the scan (24 h): the queries below then answer in milliseconds
+chonkmap scan / --keep          # full disk: exact values, minutes of work
+chonkmap tree ~/Library --depth 2
+chonkmap explain ~/Library/Caches
+chonkmap explain build-a build-b   # the bytes that the two free when both are deleted
+chonkmap diff                   # what changed between the last two kept scans
+chonkmap dupes ~/Downloads      # files with equal content that are real copies (reads file contents)
+chonkmap batch ~/proj -- top . -n 5 -- explain a b -- tree src   # many questions, one scan, no file
+chonkmap clean                  # delete the kept scans in the current directory
+chonkmap volume                 # container, snapshots, and the gap the scan cannot explain
+chonkmap --help                 # the full interface; sufficient for an agent
 ```
 
 With a kept scan (about 13 MB for a 5.6M-entry volume), `top`, `tree`, `explain` and `diff` answer
@@ -97,17 +120,17 @@ Copyright © 2026 Alex Sorokoletov. [MIT License](LICENSE).
 ## Output format
 
 JSON when an agent or a pipe reads the output; text when a person runs the tool in a terminal.
-Force one with `--json`, `--text`, `--format json|text` or `APFS_DU_FORMAT`.
+Force one with `--json`, `--text`, `--format json|text` or `CHONKMAP_FORMAT`.
 
 ## Kept scans (the cache)
 
 A scan holds the names of your directories and of your large files. That is private data, so
 the default is: no file. `top`, `tree` and `explain` scan the path and answer from memory.
 
-`--keep` saves the scan in the current directory as `apfs-du-scan-<id>.cache` (owner only). The
+`--keep` saves the scan in the current directory as `chonkmap-scan-<id>.cache` (owner only). The
 file is in plain view on purpose: you, or the agent that made it, see it as a new file and delete
-it. `apfs-du clean` deletes the kept scans of the current directory. A run of the tool in that
-directory also deletes kept scans older than 24 hours (`APFS_DU_CACHE_TTL` sets seconds).
+it. `chonkmap clean` deletes the kept scans of the current directory. A run of the tool in that
+directory also deletes kept scans older than 24 hours (`CHONKMAP_CACHE_TTL` sets seconds).
 Queries find a kept scan only from the directory that holds it. The tool has no central cache
 directory. Do not commit the file: it holds the names of your files.
 A query writes only with `--keep`. A file that you name with `--cache FILE` is yours: the tool
@@ -121,9 +144,9 @@ they scan the path again, answer from memory, and say so. They write the new sca
 the limit. A scan of a full volume is not started again automatically: you get a warning with
 the age.
 If no kept scan covers the path, a query scans it first. A query never starts a scan of a large full
-volume (more than 500,000 files; `APFS_DU_BIG_VOLUME` sets another limit): run `apfs-du scan /`
+volume (more than 500,000 files; `CHONKMAP_BIG_VOLUME` sets another limit): run `chonkmap scan /`
 for that. A scan that a query starts also stops after 500,000 entries (the same limit), with an
-error: for a large directory such as the home folder, run `apfs-du scan ~ --keep` first. A small volume (a disk image, a USB stick) is scanned as a directory is. `scan` has
+error: for a large directory such as the home folder, run `chonkmap scan ~ --keep` first. A small volume (a disk image, a USB stick) is scanned as a directory is. `scan` has
 no default path.
 If fresh scans overlap, the scan with the widest root answers, because it knows more partners
 of shared blocks. If no scan is fresh, the scan with the most specific root is made again.

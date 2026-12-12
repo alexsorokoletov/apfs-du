@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 const MB: u64 = 1024 * 1024;
-const BIN: &str = env!("CARGO_BIN_EXE_apfs-du");
+const BIN: &str = env!("CARGO_BIN_EXE_chonkmap");
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fx/root");
 const CACHE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fx-test.cache");
 
@@ -339,10 +339,10 @@ fn small_directory_is_folded_into_its_parent_but_still_answerable() {
 
 #[test]
 fn version_has_commit_count_build_number_and_commit_hash() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_apfs-du")).arg("--version").output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chonkmap")).arg("--version").output().unwrap();
     let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    // Example: "apfs-du 0.1.14 (build 3, bd9be83)" or "... bd9be83-dirty)".
-    let rest = v.strip_prefix("apfs-du 0.1.").unwrap_or_else(|| panic!("bad version: {v}"));
+    // Example: "chonkmap 0.2.14 (build 3, bd9be83)" or "... bd9be83-dirty)".
+    let rest = v.strip_prefix("chonkmap 0.2.").unwrap_or_else(|| panic!("bad version: {v}"));
     let (count, info) = rest.split_once(" (build ").unwrap_or_else(|| panic!("bad version: {v}"));
     let (build, hash) = info.strip_suffix(')').and_then(|i| i.split_once(", ")).unwrap_or_else(|| panic!("bad version: {v}"));
     assert!(count.parse::<u64>().is_ok() && build.parse::<u64>().is_ok(), "bad numbers: {v}");
@@ -355,9 +355,9 @@ const AGENT_ENV: [&str; 8] = ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_THREAD_ID", 
 fn in_terminal(args: &[&str], agent: Option<&str>) -> String {
     scan();
     let mut c = std::process::Command::new("/usr/bin/script");
-    c.args(["-q", "/dev/null", env!("CARGO_BIN_EXE_apfs-du")]).args(args).args(["--cache", CACHE]);
+    c.args(["-q", "/dev/null", env!("CARGO_BIN_EXE_chonkmap")]).args(args).args(["--cache", CACHE]);
     for v in AGENT_ENV { c.env_remove(v); }
-    c.env_remove("APFS_DU_FORMAT");
+    c.env_remove("CHONKMAP_FORMAT");
     if let Some(a) = agent { c.env(a, "1"); }
     c.stdin(std::process::Stdio::null());
     String::from_utf8_lossy(&c.output().unwrap().stdout).to_string()
@@ -385,11 +385,11 @@ fn an_agent_in_a_terminal_gets_json() {
 fn format_options_win_over_detection() {
     let (_, v) = run(&["top", ROOT, "--cache", CACHE, "--json"]);
     assert_eq!(v["command"], "top");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_apfs-du")).args(["explain", &format!("{ROOT}/clones"), "--cache", CACHE, "--format", "text"]).output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chonkmap")).args(["explain", &format!("{ROOT}/clones"), "--cache", CACHE, "--format", "text"]).output().unwrap();
     let t = String::from_utf8_lossy(&out.stdout);
     assert!(t.contains("Reclaimable     67.1 MB"), "not text: {t}");
     assert!(in_terminal(&["top", ROOT, "--json"], None).contains("\"schema\""));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_apfs-du")).args(["top", ROOT, "--format", "xml"]).output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chonkmap")).args(["top", ROOT, "--format", "xml"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
 
@@ -432,15 +432,15 @@ fn an_old_cache_is_scanned_again() {
 fn an_old_scan_of_a_full_volume_gives_a_warning_and_no_new_scan() {
     vol_scan();
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let run = |args: &[&str]| run_env(args, &[("APFS_DU_BIG_VOLUME", "0")]);
+    let run = |args: &[&str]| run_env(args, &[("CHONKMAP_BIG_VOLUME", "0")]);
     let (_, v) = run(&["top", VOL, "--cache", VCACHE, "--max-age", "0"]);
     assert!(v["rescanned"].is_null() && v["stale"]["age_s"].as_u64().unwrap() >= 1, "{v}");
     assert_eq!(v["command"], "top");
-    // The hint names the path of each scan. A bare "apfs-du scan" reads as "scan the full disk".
+    // The hint names the path of each scan. A bare "chonkmap scan" reads as "scan the full disk".
     let hint = v["stale"]["hint"].as_str().unwrap();
-    assert!(hint.contains(&format!("apfs-du scan {VOL}")) && !hint.trim_end().ends_with("scan"), "{hint}");
+    assert!(hint.contains(&format!("chonkmap scan {VOL}")) && !hint.trim_end().ends_with("scan"), "{hint}");
     let (_, v) = run(&["top", ROOT, "--cache", VCACHE, "--max-age", "0"]);
-    assert!(v["stale"]["hint"].as_str().unwrap().contains(&format!("apfs-du scan {ROOT} ")), "{v}");
+    assert!(v["stale"]["hint"].as_str().unwrap().contains(&format!("chonkmap scan {ROOT} ")), "{v}");
 }
 
 #[test]
@@ -472,8 +472,8 @@ fn a_query_with_no_scan_scans_the_path_first() {
     let (code, v) = q(&["explain", &format!("{dir}/sub/big.bin")]);
     assert!(code == 0 && n(&v, "allocated") >= 2 << 20, "{v}");
     // A large full volume is never scanned by a query. (The limit 0 makes each volume large.)
-    let (code, v) = run_env(&["top", VOL], &[("CWD", caches), ("APFS_DU_BIG_VOLUME", "0")]);
-    assert!(code == 1 && v["error"].as_str().unwrap().contains("apfs-du scan"), "{v}");
+    let (code, v) = run_env(&["top", VOL], &[("CWD", caches), ("CHONKMAP_BIG_VOLUME", "0")]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("chonkmap scan"), "{v}");
     assert_eq!(std::fs::read_dir(caches).unwrap().count(), 0);
     // A small full volume (a disk image, a USB stick) is quick: the query scans it.
     let (code, v) = q(&["top", VOL]);
@@ -505,7 +505,7 @@ fn scan_needs_a_directory_and_never_defaults_to_the_full_disk() {
     assert!(code == 2 && v["error"].as_str().unwrap().contains("DIR"), "{v}");
     scan();
     let (code, v) = run(&["scan", &format!("{ROOT}/plain/big.bin"), "--no-cache"]);
-    assert!(code == 1 && v["error"].as_str().unwrap().contains("apfs-du explain"), "{v}");
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("chonkmap explain"), "{v}");
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn no_cache_on_a_query_scans_now_and_writes_nothing() {
     assert!(code == 0 && n(&v["together"], "reclaimable") == 10 * MB && v["source"] == "live", "{v}");
     let (code, v) = q(&["explain", &format!("{ROOT}/plain/big.bin"), "--no-cache"]);
     assert!(code == 0 && n(&v, "reclaimable") == 12 * MB, "{v}");
-    let (code, _) = run_env(&["tree", VOL, "--no-cache"], &[("CWD", caches), ("APFS_DU_BIG_VOLUME", "0")]);
+    let (code, _) = run_env(&["tree", VOL, "--no-cache"], &[("CWD", caches), ("CHONKMAP_BIG_VOLUME", "0")]);
     assert_eq!(code, 1);
     let (code, v) = q(&["tree", VOL, "--no-cache"]);
     assert!(code == 0 && v["scan_root"] == VOL, "{v}");
@@ -674,7 +674,7 @@ fn a_fresh_scan_of_more_of_the_disk_wins_over_a_scan_of_a_part() {
     assert!(v["scan_root"] == VOL && v["shared_with"].as_array().is_some_and(|p| p.len() == 3), "{v}");
     // No scan is fresh: the scan of the part is the one to make again.
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let v = run_env(&["explain", &sub, "--max-age", "0"], &[("CWD", caches), ("APFS_DU_BIG_VOLUME", "0")]).1;
+    let v = run_env(&["explain", &sub, "--max-age", "0"], &[("CWD", caches), ("CHONKMAP_BIG_VOLUME", "0")]).1;
     assert!(v["scan_root"] == sub.as_str() && v["rescanned"].is_object(), "{v}");
 }
 
@@ -798,8 +798,8 @@ fn no_file_is_written_unless_the_caller_gives_keep() {
     // The file is in the current directory, with a name that shows what it is, and the
     // result tells how to delete it.
     let name = std::path::Path::new(v["cache"]["path"].as_str().unwrap()).file_name().unwrap().to_str().unwrap().to_string();
-    assert!(name.starts_with("apfs-du-scan-") && std::path::Path::new(&format!("{caches}/{name}")).exists(), "{v}");
-    assert!(v["cache"]["note"].as_str().unwrap().contains("apfs-du clean"), "{v}");
+    assert!(name.starts_with("chonkmap-scan-") && std::path::Path::new(&format!("{caches}/{name}")).exists(), "{v}");
+    assert!(v["cache"]["note"].as_str().unwrap().contains("chonkmap clean"), "{v}");
     let (_, v) = q(&["top", &dir]);
     assert!(v["scanned"].is_null() && v["kept_scan"].as_str() == Some(name.as_str()), "{v}");
     // An old kept scan: a query with no --keep scans again in memory and does not write.
@@ -832,7 +832,7 @@ fn a_kept_scan_is_deleted_when_it_expires() {
     assert_eq!(std::fs::read_dir(caches).unwrap().count(), 2);
     std::thread::sleep(std::time::Duration::from_millis(2100));
     // Each run deletes the scans that are older than the limit (here: 1 second).
-    let (code, v) = run_env(&["top", &dir, "--max-age", "never"], &[("CWD", caches), ("APFS_DU_CACHE_TTL", "1")]);
+    let (code, v) = run_env(&["top", &dir, "--max-age", "never"], &[("CWD", caches), ("CHONKMAP_CACHE_TTL", "1")]);
     assert!(code == 0 && v["scanned"].is_object(), "{v}");
     assert_eq!(std::fs::read_dir(caches).unwrap().count(), 0);
 }
@@ -881,7 +881,7 @@ fn explain_of_one_large_file_with_no_scan_does_not_blame_a_small_file() {
     let (code, v) = run_env(&["explain", &format!("{ROOT}/xclone/dirA/x.bin")], &[("CWD", &cwd)]);
     let notes = strs(&v["notes"]);
     assert!(code == 0 && v["source"] == "live", "{v}");
-    assert!(!notes.contains("small file") && notes.contains(&format!("apfs-du explain {ROOT}/xclone/dirA")), "{notes}");
+    assert!(!notes.contains("small file") && notes.contains(&format!("chonkmap explain {ROOT}/xclone/dirA")), "{notes}");
     // The partners are not known, so the shared bytes are not known: not 0.
     assert!(v["shared_outside"].is_null() && n(&v, "reclaimable_max") == 8 * MB, "{v}");
     // The example in the note for shared bytes was wrong for a partner in a different directory.
@@ -917,8 +917,8 @@ fn volume_gives_the_gap_with_no_kept_scan_or_tells_how_to_get_it() {
     assert!(code == 0 && v["reconcile"]["gap_pct"].is_number() && v["scanned"].is_object(), "{v}");
     assert!(v["reconcile"]["gap_causes"].as_str().unwrap().starts_with("possible causes"), "{v}");
     // A large volume is not scanned: the result tells what to run.
-    let (code, v) = run_env(&["volume", VOL], &[("CWD", &cwd), ("APFS_DU_BIG_VOLUME", "0")]);
-    assert!(code == 0 && v["reconcile"].is_null() && v["reconcile_hint"].as_str().unwrap().contains(&format!("apfs-du scan {VOL} --keep")), "{v}");
+    let (code, v) = run_env(&["volume", VOL], &[("CWD", &cwd), ("CHONKMAP_BIG_VOLUME", "0")]);
+    assert!(code == 0 && v["reconcile"].is_null() && v["reconcile_hint"].as_str().unwrap().contains(&format!("chonkmap scan {VOL} --keep")), "{v}");
     assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0);
 }
 
@@ -952,23 +952,23 @@ fn batch_answers_many_questions_with_one_scan_and_no_file() {
 #[test]
 fn a_query_stops_its_own_scan_of_a_large_directory() {
     // `top ~` scanned the full home folder in memory. A query now stops its scan at the
-    // APFS_DU_BIG_VOLUME entry limit and tells the caller to run the scan with --keep.
+    // CHONKMAP_BIG_VOLUME entry limit and tells the caller to run the scan with --keep.
     let dir = empty_cwd("limitfx");
     for d in 0..3 {
         std::fs::create_dir_all(format!("{dir}/d{d}")).unwrap();
         for f in 0..20 { std::fs::write(format!("{dir}/d{d}/f{f}"), b"x").unwrap(); }
     }
     let cwd = empty_cwd("limit-caches");
-    let low = [("CWD", cwd.as_str()), ("APFS_DU_BIG_VOLUME", "30")];
-    let hint = format!("apfs-du scan {dir} --keep");
+    let low = [("CWD", cwd.as_str()), ("CHONKMAP_BIG_VOLUME", "30")];
+    let hint = format!("chonkmap scan {dir} --keep");
     for args in [vec!["top", &dir], vec!["tree", &dir], vec!["explain", &dir], vec!["top", &dir, "--no-cache"], vec!["top", &dir, "--keep"], vec!["batch", &dir, "--", "top", "."]] {
         let (code, v) = run_env(&args, &low);
         let err = v["error"].as_str().unwrap_or_else(|| panic!("{args:?}: no error: {v}"));
-        assert!(code == 1 && err.contains(&hint) && err.contains("APFS_DU_BIG_VOLUME"), "{args:?}: {v}");
+        assert!(code == 1 && err.contains(&hint) && err.contains("CHONKMAP_BIG_VOLUME"), "{args:?}: {v}");
     }
     assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0, "a stopped scan wrote a file");
     // A higher limit lets the query scan.
-    let (code, v) = run_env(&["top", &dir], &[("CWD", &cwd), ("APFS_DU_BIG_VOLUME", "1000")]);
+    let (code, v) = run_env(&["top", &dir], &[("CWD", &cwd), ("CHONKMAP_BIG_VOLUME", "1000")]);
     assert!(code == 0 && v["scanned"].is_object(), "{v}");
     // An explicit scan has no limit, and the queries then read the kept scan.
     let (code, v) = run_env(&["scan", &dir, "--keep"], &low);

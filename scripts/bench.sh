@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compares apfs-du with du, GNU du, dust and dua on one directory (warm cache).
+# Compares chonkmap with du, GNU du, dust and dua on one directory (warm cache).
 # Usage: scripts/bench.sh DIR [RUNS]
 # The runs are interleaved (one of each tool per round) and the best wall time is kept,
 # because the kernel cache state changes between runs.
@@ -10,11 +10,11 @@ DIR="${1:?usage: bench.sh DIR [RUNS]}"; RUNS="${2:-5}"
 cd "$(dirname "$0")/.."
 cargo build --release -q
 mkdir -p bench-results
-python3 - "$PWD/target/release/apfs-du" "$DIR" "$RUNS" <<'PY' | tee "bench-results/bench-$(date +%Y%m%d-%H%M%S).txt"
+python3 - "$PWD/target/release/chonkmap" "$DIR" "$RUNS" <<'PY' | tee "bench-results/bench-$(date +%Y%m%d-%H%M%S).txt"
 import json, os, shutil, subprocess, sys, time
 b, d, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
-tools = [("apfs-du (2 threads, default)", [b, "scan", d, "--no-cache"]), ("apfs-du --threads 1", [b, "scan", d, "--no-cache", "--threads", "1"]),
-         ("apfs-du --threads 4", [b, "scan", d, "--no-cache", "--threads", "4"]), ("du -sk", ["du", "-sk", d]), ("GNU du -sk", ["gdu", "-sk", d]),
+tools = [("chonkmap (2 threads, default)", [b, "scan", d, "--no-cache"]), ("chonkmap --threads 1", [b, "scan", d, "--no-cache", "--threads", "1"]),
+         ("chonkmap --threads 4", [b, "scan", d, "--no-cache", "--threads", "4"]), ("du -sk", ["du", "-sk", d]), ("GNU du -sk", ["gdu", "-sk", d]),
          ("dust", ["dust", "-d", "1", "-n", "10", d]), ("dua", ["dua", d])]
 tools = [t for t in tools if shutil.which(t[1][0])]
 def run(cmd):

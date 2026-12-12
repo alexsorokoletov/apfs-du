@@ -3,7 +3,7 @@
 //! walk completes it. Runs on its own small APFS disk image (no sudo).
 use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_apfs-du");
+const BIN: &str = env!("CARGO_BIN_EXE_chonkmap");
 const DIR: &str = env!("CARGO_MANIFEST_DIR");
 
 fn sh(script: &str) {
