@@ -11,18 +11,18 @@ installs the new binary (the `post-commit` hook runs `scripts/install.sh` in the
 in `target/install.log`). Undo: `git config --unset core.hooksPath`.
 
 `./scripts/install.sh` alone builds the release binary and installs it in `~/.local/bin`
-(`APFS_DU_BIN_DIR` sets another directory). It does not change the git configuration.
+(`CHONKMAP_BIN_DIR` sets another directory). It does not change the git configuration.
 
 ## Version
 
-`apfs-du --version` prints, for example, `apfs-du 0.1.14 (build 3, bd9be83)`:
+`chonkmap --version` prints, for example, `chonkmap 0.1.14 (build 3, bd9be83)`:
 
 - `14`: the number of commits. It goes up with each commit.
 - `build 3`: a local build number. It goes up with each run of the install script.
 - `bd9be83`: the commit. `-dirty` is added when the build had changes that were not committed.
 
 `build.rs` makes this string from git. A build with no git data of this repository (a source
-tarball, a Homebrew build) prints the Cargo version, for example `apfs-du 0.1.0 (build 0, nogit)`.
+tarball, a Homebrew build) prints the Cargo version, for example `chonkmap 0.1.0 (build 0, nogit)`.
 
 ## Tests
 
@@ -33,7 +33,7 @@ directory, use `--threads 1 --background`. See the incident note in
 
 ```
 ./scripts/make-fixtures.sh                          # APFS disk image with clone, hard-link, sparse, compressed cases
-cargo test --bin apfs-du                            # unit tests
+cargo test --bin chonkmap                            # unit tests
 cargo test --test fixtures                          # expected numbers come from the fixture definition and from du
 cargo test --test dupes                             # files with equal content
 cargo test --test delete -- --nocapture             # predicts the reclaim, deletes, compares with the real free-space change
@@ -50,13 +50,13 @@ each push to `main`.
 1. Set `version` in `Cargo.toml` to the new version (for example `0.2.0`) and merge to `main`.
 2. Tag that commit `v0.2.0` and push the tag. The workflow `.github/workflows/release.yml` checks
    that the tag is the Cargo version, builds the arm64 binary on `macos-15`, packs
-   `apfs-du-v0.2.0-aarch64-apple-darwin.tar.gz` and its `.sha256`, and attaches them to a GitHub
+   `chonkmap-v0.2.0-aarch64-apple-darwin.tar.gz` and its `.sha256`, and attaches them to a GitHub
    release.
-3. Homebrew: the formula draft is `packaging/homebrew/apfs-du.rb`. It builds from the source
+3. Homebrew: the formula draft is `packaging/homebrew/chonkmap.rb`. It builds from the source
    tarball of the tag. Set its `url` to
-   `https://github.com/alexsorokoletov/apfs-du/archive/refs/tags/v0.2.0.tar.gz` and its `sha256`
+   `https://github.com/alexsorokoletov/chonkmap/archive/refs/tags/v0.2.0.tar.gz` and its `sha256`
    to `curl -sL URL | shasum -a 256`, then copy it into the tap repository
-   (`alexsorokoletov/homebrew-tap`, `Formula/apfs-du.rb`).
+   (`alexsorokoletov/homebrew-tap`, `Formula/chonkmap.rb`).
 
-A build of a tagged commit prints the tag, for example `apfs-du 0.2.0 (bd9be83)`. A Homebrew
+A build of a tagged commit prints the tag, for example `chonkmap 0.2.0 (bd9be83)`. A Homebrew
 build has no git data and prints the Cargo version. Both are the same when step 1 is done.

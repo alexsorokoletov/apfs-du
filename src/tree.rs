@@ -188,7 +188,7 @@ impl Mapped {
         let md = f.metadata().map_err(|e| e.to_string())?;
         if private && (!md.file_type().is_file() || md.uid() != unsafe { libc::getuid() } || md.mode() & 0o077 != 0) { return Err(format!("{} is not a private file of this user", path.display())); }
         let len = md.len() as usize;
-        if len < 128 { return Err(format!("{} is not an apfs-du cache", path.display())); }
+        if len < 128 { return Err(format!("{} is not an chonkmap cache", path.display())); }
         let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
         if ptr == libc::MAP_FAILED { return Err("mmap failed".into()); }
         let m = Mapped { ptr, len };
@@ -198,7 +198,7 @@ impl Mapped {
     pub fn tree(&self) -> Result<Tree<'_>, String> {
         let b = unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) };
         let hdr: Header = unsafe { std::ptr::read(b.as_ptr() as *const Header) };
-        if hdr.magic != MAGIC || hdr.version != VERSION { return Err("not an apfs-du cache, or a different version; run scan again".into()); }
+        if hdr.magic != MAGIC || hdr.version != VERSION { return Err("not an chonkmap cache, or a different version; run scan again".into()); }
         let n = hdr.node_count as usize;
         let u = hdr.unscanned_count as usize;
         let o_nodes = 128usize;

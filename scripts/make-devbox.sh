@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds a synthetic "developer disk" on an APFS disk image, for agent tests of apfs-du.
+# Builds a synthetic "developer disk" on an APFS disk image, for agent tests of chonkmap.
 # No private data: all files are generated. No sudo.
 set -euo pipefail
 cd "$(dirname "$0")/.."

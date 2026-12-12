@@ -14,7 +14,7 @@ jobs:
       - name: Build fixtures (APFS disk image, no sudo)
         run: ./scripts/make-fixtures.sh
       - name: Unit tests
-        run: cargo test --bin apfs-du
+        run: cargo test --bin chonkmap
       - name: Fixture tests
         run: cargo test --test fixtures
       - name: Dupes tests

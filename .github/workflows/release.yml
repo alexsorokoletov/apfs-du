@@ -21,11 +21,11 @@ jobs:
       - name: Pack
         id: pack
         run: |
-          name="apfs-du-${GITHUB_REF_NAME}-aarch64-apple-darwin"
+          name="chonkmap-${GITHUB_REF_NAME}-aarch64-apple-darwin"
           mkdir -p "dist/$name"
-          cp target/release/apfs-du README.md LICENSE SKILL.md "dist/$name/"
-          file "dist/$name/apfs-du" | grep -q arm64
-          "dist/$name/apfs-du" --version
+          cp target/release/chonkmap README.md LICENSE SKILL.md "dist/$name/"
+          file "dist/$name/chonkmap" | grep -q arm64
+          "dist/$name/chonkmap" --version
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           cat "dist/$name.tar.gz.sha256"

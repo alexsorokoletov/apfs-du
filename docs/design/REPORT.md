@@ -1,4 +1,4 @@
-# apfs-du report
+# chonkmap report
 
 Date: 2026-11-16. Machine: MacBook Pro, Apple M1 Max (8 performance + 2 efficiency cores), macOS 27.2.1,
 APFS Data volume with FileVault, 789 GB used, 2 Time Machine local snapshots.
@@ -63,16 +63,16 @@ The tool prints this gap; it does not hide it.
 
 ## 4. Speed
 
-Directory with 1,329,168 entries, warm cache, `hyperfine`, 5 runs each, apfs-du at 4 threads:
+Directory with 1,329,168 entries, warm cache, `hyperfine`, 5 runs each, chonkmap at 4 threads:
 
 | Tool | Wall | CPU (user + system) | Memory |
 |---|---|---|---|
-| apfs-du, 4 threads | 3.32 s | 12.8 s | 84 MB |
+| chonkmap, 4 threads | 3.32 s | 12.8 s | 84 MB |
 | dua | 3.21 s | 25.2 s | 23 MB |
 | dust | 6.65 s | n/a | 511 MB |
 | du | 17.35 s | 16.9 s | 5 MB |
 
-The memory value for apfs-du is from the layout before the last memory change.
+The memory value for chonkmap is from the layout before the last memory change.
 
 Thread scaling, same directory (two passes, values agree to 2%):
 
@@ -132,9 +132,9 @@ Things that were measured and gave nothing: a larger read buffer, `openat` relat
   extreme query (`tree --depth 12 -n 1000`, 829 kB of JSON) uses 4.5 MB as JSON and 10.4 MB as
   text, 0.01 s. The JSON path does not parse anything. The binary grew from 571 kB to 654 kB.
 - The scan reads metadata and block addresses only. At the time of this report it wrote one
-  cache file (owner-only, in `~/Library/Caches/apfs-du/`), and `--no-cache` wrote nothing.
+  cache file (owner-only, in `~/Library/Caches/chonkmap/`), and `--no-cache` wrote nothing.
   Note (later change): the tool now writes no file unless the caller gives `--keep`. A kept
-  scan goes into the current directory as `apfs-du-scan-<id>.cache`. See the README.
+  scan goes into the current directory as `chonkmap-scan-<id>.cache`. See the README.
 
 ## 6. Incident: kernel panic during tests
 
@@ -178,7 +178,7 @@ Changes after the incident:
 ## 8. Tests with agents
 
 Two agents got six questions each about a synthetic disk (`scripts/make-devbox.sh`). They had
-only `apfs-du --help`. Each one had to give an answer, its commands, and its opinion of the tool.
+only `chonkmap --help`. Each one had to give an answer, its commands, and its opinion of the tool.
 
 First round (version 0.1.21):
 
@@ -190,7 +190,7 @@ First round (version 0.1.21):
 
 Findings, and what changed (SPEC.md amendments 13 to 15):
 
-- The hint of the stale warning said "Run: apfs-du scan". That command scanned the full disk.
+- The hint of the stale warning said "Run: chonkmap scan". That command scanned the full disk.
   Now the hint names the path, and `scan` has no default path.
 - Two clone directories each showed 0 reclaimable bytes, and nothing told that the two together
   free 84 MB. Now `explain` lists the partners, and `explain A B` gives the value of the set.

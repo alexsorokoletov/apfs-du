@@ -1,4 +1,4 @@
-# apfs-du specification
+# chonkmap specification
 
 Version: 0.7 (2026-11-17). Status: implemented; see REPORT.md for measured results.
 
@@ -6,12 +6,12 @@ Copyright © 2026 Alex Sorokoletov. MIT License.
 
 ## 1. Goal
 
-`apfs-du` is a read-only disk space analyzer for macOS APFS. Its users are
+`chonkmap` is a read-only disk space analyzer for macOS APFS. Its users are
 coding agents (Claude Code, opencode, Codex).
 
 The one claim:
 
-> For any path, `apfs-du` tells an agent how many bytes come back on delete,
+> For any path, `chonkmap` tells an agent how many bytes come back on delete,
 > and it does this faster and with less CPU and memory than `du`, `gdu`,
 > `dust`, and `dua`.
 
@@ -167,7 +167,7 @@ without `sudo purge`. The report must say so.
 
 ## 8. Rules for the repository
 
-- Repository `alexsorokoletov/apfs-du`, MIT License.
+- Repository `alexsorokoletov/chonkmap`, MIT License.
 - Documents and reference material go into `docs/<license-type>/`.
 - Apple documentation is referred to by link and notes. It is not copied.
 - No output of a scan of a real disk goes into the repository, CI, or issues.
@@ -199,7 +199,7 @@ These points changed after the spike and the first real scans. REPORT.md gives t
    completes it, not at the end of the scan. The maximum thread count is 32.
 8. Output format. The order of the rules is:
    1. `--json`, `--text` or `--format json|text`.
-   2. The environment variable `APFS_DU_FORMAT`.
+   2. The environment variable `CHONKMAP_FORMAT`.
    3. JSON, if an agent runs the tool. The tool looks for these variables: `CLAUDECODE`,
       `CODEX_SANDBOX`, `CODEX_THREAD_ID`, `OPENCODE`, `AI_AGENT`, `AGENT`, `CURSOR_AGENT`,
       `GEMINI_CLI`.
@@ -220,7 +220,7 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     `scan` tells the time for which queries use the cache (`cache.fresh_for_s`).
 12. A query with no scan. If no cache covers the path, `top`, `tree` and `explain` scan the path
     first and say so (`scanned`). `explain` of one file reads only that file. A query never
-    starts a scan of a full volume: the caller must run `scan`. `APFS_DU_CACHE_DIR` sets
+    starts a scan of a full volume: the caller must run `scan`. `CHONKMAP_CACHE_DIR` sets
     another cache directory; the owner and mode checks stay.
 13. Tests with agents (Codex, opencode with a DeepSeek model; 12 sessions on a synthetic disk)
     gave these changes. REPORT.md section 8 gives the results.
@@ -245,7 +245,7 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     (V2) checks two sets against the real change of free space.
 16. Changes after the second round of tests with agents (REPORT.md section 8).
     - Large volume. A query starts no scan of a full volume with more than 500,000 files
-      (`APFS_DU_BIG_VOLUME` sets another limit). A smaller volume is scanned as a directory
+      (`CHONKMAP_BIG_VOLUME` sets another limit). A smaller volume is scanned as a directory
       is: first scan, scan again when old, and `--no-cache`. This replaces "never a full
       volume" in amendments 11, 12 and 13.
     - Cache choice. Of the scans that cover the path and are not older than `--max-age`, the
@@ -272,15 +272,15 @@ These points changed after the spike and the first real scans. REPORT.md gives t
     also from folders that macOS protects (if the terminal has Full Disk Access). So:
     - `scan`, `top`, `tree` and `explain` write no file by default. A query with no kept scan
       scans the path and answers from memory (`scanned`). This is also true for a set of paths.
-    - `--keep` saves the scan in the current directory as `apfs-du-scan-<id>.cache`, mode 600.
+    - `--keep` saves the scan in the current directory as `chonkmap-scan-<id>.cache`, mode 600.
       The file is in plain view: the caller sees it as a new file and deletes it. There is no
-      central cache directory and no `APFS_DU_CACHE_DIR`. Queries look for kept scans only in
+      central cache directory and no `CHONKMAP_CACHE_DIR`. Queries look for kept scans only in
       the current directory, and only at files with that name.
     - `--cache FILE` on `scan` also writes, to the file that the caller names.
     - A query writes only with `--keep`. A kept scan of a directory that is older than
       `--max-age` is made again in memory (`rescanned`, with `saved`).
     - `clean` deletes the kept scans of the current directory. Each run also deletes those
-      older than 24 hours (`APFS_DU_CACHE_TTL`, in seconds). Only files named `apfs-du-scan-*`
+      older than 24 hours (`CHONKMAP_CACHE_TTL`, in seconds). Only files named `chonkmap-scan-*`
       are deleted. A file named with `--cache` is not deleted.
     - The scan result gives `cache.path`, `cache.expires_in_s` and a note to delete the file,
       or `cache_hint` when nothing was saved. A query that reads a kept scan gives `kept_scan`.

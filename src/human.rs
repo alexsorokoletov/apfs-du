@@ -142,11 +142,11 @@ fn scan(v: &Value, out: &mut String) {
             None => out.push_str("Saved. top, tree and explain use it until you run scan again.\n"),
         }
         let _ = writeln!(out, "File: {}", s(&v["cache"], "path"));
-        let _ = writeln!(out, "It holds names of your files and directories. Delete it when you are done: apfs-du clean");
+        let _ = writeln!(out, "It holds names of your files and directories. Delete it when you are done: chonkmap clean");
     } else {
         out.push_str("Not saved: no file was written. To save the scan for queries: add --keep\n");
     }
-    out.push_str("Next: apfs-du top PATH, apfs-du tree PATH, apfs-du explain PATH\n");
+    out.push_str("Next: chonkmap top PATH, chonkmap tree PATH, chonkmap explain PATH\n");
 }
 
 fn shared_with(v: &Value, out: &mut String) {
